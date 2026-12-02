@@ -18,20 +18,23 @@ This prompt takes no parameters. You will be asked to provide:
 ### 1. Verify Dependencies
 
 **Constraints:**
-- You MUST verify these tools are available: cedar_analysis___comparepolicysets, cedar_analysis___analyzepolicies, fs_read
+- You MUST verify these tools from this server are available: compare-policy-sets, analyze-policies
+- Your client may list these tools with a server prefix or other changes to the name; use the name your client shows for them
+- You MUST verify a tool for reading local files is available, such as fs_read
 - You MUST inform user of any missing tools and ask if they want to proceed
 
 ### 2. Load Files
 
 **Constraints:**
-- You MUST read all three files using fs_read tool
+- You MUST read all three files using the file reading tool
 - You MUST validate files exist and contain valid Cedar content
 - You MUST combine current policies with new policy for analysis
+- You MUST pass file contents, not file paths, to compare-policy-sets and analyze-policies
 
 ### 3. Compare Policy Sets
 
 **Constraints:**
-- You MUST use cedar_analysis___comparepolicysets with current vs combined policy sets
+- You MUST use compare-policy-sets with the current policies as policy_set1, the combined policies as policy_set2, and the schema as schema
 - You MUST present results in a simple table showing entity, action, and change type
 - You MUST focus on meaningful changes (more/less permissive)
 
@@ -67,7 +70,7 @@ This prompt takes no parameters. You will be asked to provide:
 ### 5. Analyze Policy Issues
 
 **Constraints:**
-- You MUST use cedar_analysis___analyzepolicies on combined policy set
+- You MUST use analyze-policies with the combined policies as policy_set and the schema as schema
 - You MUST check for: shadowed permits, impossible conditions, forbid overrides, complete denials
 - You MUST present findings in a table with Issue Type, Description, Impact Level
 
