@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- `RequestGenerator::generate_request` can now fail with `mcp-tools-sdk`'s new `RecursiveReference` validation error, through `RequestGeneratorError::MCPValidationError`, for an argument or supplied tool result that reaches a `$ref` cycle consuming no part of the value, where it overflowed the stack before (a ring of definitions too long for the stack still overflows).
+
 ## [0.9.0] - 2026-12-17
 
 ### Added

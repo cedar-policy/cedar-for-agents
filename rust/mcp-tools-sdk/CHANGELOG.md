@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- Breaking: `ValidationError` has a new variant, `RecursiveReference`, for a call that reaches a `$ref` cycle consuming no part of the value (see Fixed). `RecursiveReferenceError::name()` gives the definition's name. The definitions involved still load; only a call that reaches the cycle fails. Exhaustive matches on `ValidationError` must handle the new variant.
+- Validation is memoized: each part of a value is checked against each `$ref` definition at most once per call (a definition with no child schema, such as `{"type": "integer"}`, is checked directly each time it is reached), and typed values are built only along the alternatives that matched. Recursive `anyOf`, `oneOf` and `type`-list schemas, which could take time exponential in the value's depth, now take a number of steps linear in the number of nodes of the value for a given schema. The first phase, which decides whether the value is accepted, visits at most `V x S x U` schema nodes plus sorting object members (`V` the value's nodes, `S` the schema's node positions with definitions, `U` the larger of 1 and the largest number of alternatives of any union). The second phase, which builds the typed value, visits at most `V x (L + U)` nodes (`L` the longest chain of `$ref` and union nodes with no array, tuple or object step between them). In both bounds `V` counts each argument's value nodes once for each parameter declaration that checks it, which with unique parameter names is the number of value nodes.
+- Breaking: object members that `properties` does not declare (checked against `additionalProperties`), and undeclared arguments or results, are checked in ascending name order, so the same input always gives the same result. Before, that order changed from run to run, and with it the result whenever more than one such member or argument could decide it: which member an error names, the error variant, and whether the call reached a `$ref` cycle and overflowed the stack. So a call `main` accepted on some runs can now fail on every run, and one that overflowed on some runs can now pass. For example, for an object whose members are tuples whose second element is such a cycle, in a union with a `{}` fallback, `{"a": [1, 0], "b": ["x", 0]}` passed on some runs and overflowed on others, and now always fails with `RecursiveReference`; `{"a": ["x", 0], "b": [1, 0]}` overflowed on some runs and passed on others, and now always passes through the `{}` fallback.
+
+### Fixed
+- A `$ref` cycle that consumes no input now gives an error instead of overflowing the stack, for cycles that fit in the stack; a longer ring of definitions still overflows, as before.
+
 ## [0.6.0] - 2026-12-17
 
 ### Changed

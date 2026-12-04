@@ -14,19 +14,75 @@
  * limitations under the License.
  */
 
-use crate::data::{
-    self, DeclaredObjectShape, Input, Output, TypedInput, TypedOutput, TypedValue, Value,
-};
-use crate::description::{self, PropertyType, ToolDescription};
+//! Validation of tool inputs and outputs against their [`PropertyType`]s.
+//!
+//! One call works in two phases over the borrowed argument values. Phase 1 decides whether every
+//! argument is accepted, remembering each `$ref` result (by definition and instance node) where
+//! another path of the call can reach the same pair, and each union's chosen alternative where
+//! phase 2 cannot find it again cheaply, so no part of the value is checked twice against the
+//! same definition. Phase 2 builds the [`TypedValue`]s along the accepted path only. A failure is
+//! turned into the public [`ValidationError`] at the end.
+
+use crate::data::{DeclaredObjectShape, Input, Output, TypedInput, TypedOutput, TypedValue, Value};
+use crate::description::{self, Property, PropertyType, ToolDescription};
 use crate::err::ValidationError;
+use crate::parser::json_value::LocatedValue;
 use itertools::Itertools;
 use smol_str::{SmolStr, ToSmolStr};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::ptr;
+use std::rc::Rc;
+
+/// A hasher for keys made of addresses (and slice lengths). Each word is mixed into the state by
+/// a 64 x 64 -> 128-bit multiply whose two halves are xored ("folded"), so every input bit
+/// reaches the low bits the table uses to pick a bucket and the high bits it keeps as a tag. A
+/// plain multiply would leave the low bits of an aligned address (always zero) zero in the hash.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct AddrHasher(u64);
+
+impl std::hash::Hasher for AddrHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for chunk in bytes.chunks(8) {
+            let mut word = [0; 8];
+            for (to, from) in word.iter_mut().zip(chunk) {
+                *to = *from;
+            }
+            self.write_u64(u64::from_le_bytes(word));
+        }
+    }
+
+    #[inline]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "The casts take the low and the high 64 bits of the 128-bit product."
+    )]
+    fn write_u64(&mut self, word: u64) {
+        let product = u128::from(self.0 ^ word) * 0x9e37_79b9_7f4a_7c15_u128;
+        self.0 = (product as u64) ^ ((product >> 64) as u64);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, word: usize) {
+        self.write_u64(word as u64);
+    }
+}
+
+/// Builds [`AddrHasher`]s.
+pub(crate) type AddrBuild = std::hash::BuildHasherDefault<AddrHasher>;
+
+mod borrowed;
+
+#[cfg(test)]
+mod walk_tests;
 
 pub(crate) fn validate_input(
     tool: &ToolDescription,
     input: &Input,
-    mut type_defs: HashMap<SmolStr, description::PropertyTypeDef>,
+    type_defs: HashMap<SmolStr, description::PropertyTypeDef>,
 ) -> Result<TypedInput, ValidationError> {
     if tool.name() != input.name() {
         return Err(ValidationError::mismatched_names(
@@ -35,10 +91,12 @@ pub(crate) fn validate_input(
         ));
     }
 
-    type_defs.extend(tool.type_defs.type_defs.clone());
-
-    let args = input.get_args().collect();
-    let args = validate_parameters(&tool.inputs, &args, &mut type_defs)?;
+    let args = validate_parameters(
+        &tool.inputs,
+        &input.args,
+        &tool.type_defs.type_defs,
+        type_defs,
+    )?;
     Ok(TypedInput {
         name: input.name.clone(),
         args,
@@ -48,188 +106,1253 @@ pub(crate) fn validate_input(
 pub(crate) fn validate_output(
     tool: &ToolDescription,
     output: &Output,
-    mut type_defs: HashMap<SmolStr, description::PropertyTypeDef>,
+    type_defs: HashMap<SmolStr, description::PropertyTypeDef>,
 ) -> Result<TypedOutput, ValidationError> {
-    type_defs.extend(tool.type_defs.type_defs.clone());
-
-    let results = output.get_results().collect();
-    let results = validate_parameters(&tool.outputs, &results, &mut type_defs)?;
+    let results = validate_parameters(
+        &tool.outputs,
+        &output.results,
+        &tool.type_defs.type_defs,
+        type_defs,
+    )?;
     Ok(TypedOutput { results })
+}
+
+/// The type definitions of one call: server or caller, then tool, then parameter scope.
+type TypeDefs = HashMap<SmolStr, description::PropertyTypeDef>;
+
+/// A single populated scope is already the complete map for this call. With
+/// several scopes, parameter definitions override tool definitions, which
+/// override definitions supplied by the caller.
+fn definitions_for_call<'a>(
+    caller: &'a mut TypeDefs,
+    tool: &'a TypeDefs,
+    parameters: &'a TypeDefs,
+) -> &'a TypeDefs {
+    if caller.is_empty() {
+        if parameters.is_empty() {
+            return tool;
+        }
+        if tool.is_empty() {
+            return parameters;
+        }
+    }
+    caller.extend(tool.clone());
+    caller.extend(parameters.clone());
+    caller
 }
 
 fn validate_parameters(
     types: &description::Parameters,
-    vals: &HashMap<&str, data::BorrowedValue<'_>>,
-    type_defs: &mut HashMap<SmolStr, description::PropertyTypeDef>,
+    vals: &HashMap<SmolStr, LocatedValue>,
+    tool_defs: &TypeDefs,
+    mut caller_defs: TypeDefs,
 ) -> Result<HashMap<SmolStr, TypedValue>, ValidationError> {
-    type_defs.extend(types.type_defs.type_defs.clone());
+    let type_defs = definitions_for_call(&mut caller_defs, tool_defs, &types.type_defs.type_defs);
 
-    let mut props = HashMap::new();
-    for property in types.properties() {
-        match vals.get(property.name()) {
-            Some(val) => {
-                let ty_val = validate_property_type(
-                    property.property_type(),
-                    val.clone().into(),
-                    type_defs,
-                )?;
-                props.insert(property.name().to_smolstr(), ty_val);
-            }
-            None if property.is_required() => {
-                return Err(ValidationError::missing_required_property(
-                    property.name().into(),
-                ))
-            }
-            None => (),
-        }
+    if let Some(result) = borrowed::try_array(types, vals, type_defs) {
+        return result;
     }
-    for val in vals.keys() {
-        if !props.contains_key(*val) {
-            return Err(ValidationError::unexpected_property(val));
-        }
-    }
-    Ok(props)
+
+    // Every argument is converted once, before the walk starts, into this vector, which is not
+    // changed or dropped until the call returns. The walk keys its maps by the addresses of these
+    // values and borrows them, so the compiler checks that each address names one live node for
+    // as long as the walk exists. Arguments are kept in ascending name order, so the same input
+    // always gives the same result.
+    let mut args: Vec<(&str, Value)> = vals
+        .iter()
+        .map(|(name, val)| {
+            #[cfg(test)]
+            borrowed::tests::converted();
+            (name.as_str(), Value::from(val))
+        })
+        .collect();
+    args.sort_unstable_by(|left, right| left.0.cmp(right.0));
+    let args = args;
+
+    // The walk's maps are built on the heap, out of line, so this frame, which stays below the
+    // whole recursive walk, holds only a pointer to them.
+    let mut walk = Walk::boxed(type_defs);
+    walk.parameters(types, &args).map_err(Failure::into_error)
 }
 
-fn validate_property_type(
-    ty: &PropertyType,
-    val: Value,
-    type_defs: &HashMap<SmolStr, description::PropertyTypeDef>,
-) -> Result<TypedValue, ValidationError> {
-    match (ty, val) {
-        (PropertyType::Bool, Value::Bool(b)) => Ok(TypedValue::Bool(b)),
-        (PropertyType::Integer, Value::Number(num)) => match num.to_i64() {
-            Some(i) => Ok(TypedValue::Integer(i)),
-            None => Err(ValidationError::invalid_integer_literal(num.as_str())),
-        },
-        (PropertyType::Float, Value::Number(num)) => match num.to_f64() {
-            Some(f) => Ok(TypedValue::Float(f)),
-            None => Err(ValidationError::invalid_float_literal(num.as_str())),
-        },
-        (PropertyType::Number, Value::Number(num)) => Ok(TypedValue::Number(num)),
-        (PropertyType::String, Value::String(s)) => Ok(TypedValue::String(s)),
-        (PropertyType::Decimal, Value::String(s)) => {
-            if !is_decimal(&s) {
-                Err(ValidationError::invalid_decimal_literal(&s))
-            } else {
-                Ok(TypedValue::Decimal(s))
+/// Why phase 1 refused a value: enough to build the public [`ValidationError`] that a single
+/// pass over the value returns for the same input. Cheap to clone, so a `$ref` result can be
+/// remembered and reused.
+#[derive(Debug, Clone)]
+enum Failure<'v> {
+    Type,
+    Integer(&'v str),
+    Float(&'v str),
+    Decimal(&'v str),
+    Datetime(&'v str),
+    Duration(&'v str),
+    IpAddr(&'v str),
+    EnumVariant(&'v str),
+    TupleSize {
+        expected: usize,
+        found: usize,
+    },
+    Union,
+    MissingRequired(SmolStr),
+    Unexpected(&'v str),
+    TypeName(SmolStr),
+    /// A `$ref` repeated for the same instance node, so the definitions refer to themselves
+    /// without consuming any part of the value. It stops the whole call: no other union
+    /// alternative is tried and nothing more is remembered.
+    Recursive(SmolStr),
+}
+
+impl Failure<'_> {
+    fn into_error(self) -> ValidationError {
+        match self {
+            Self::Type => ValidationError::InvalidValueForType,
+            Self::Integer(literal) => ValidationError::invalid_integer_literal(literal),
+            Self::Float(literal) => ValidationError::invalid_float_literal(literal),
+            Self::Decimal(literal) => ValidationError::invalid_decimal_literal(literal),
+            Self::Datetime(literal) => ValidationError::invalid_datetime_literal(literal),
+            Self::Duration(literal) => ValidationError::invalid_duration_literal(literal),
+            Self::IpAddr(literal) => ValidationError::invalid_ipaddr_literal(literal),
+            Self::EnumVariant(literal) => ValidationError::invalid_enum_variant(literal),
+            Self::TupleSize { expected, found } => {
+                ValidationError::wrong_tuple_size(expected, found)
+            }
+            Self::Union => ValidationError::InvalidValueForUnionType,
+            Self::MissingRequired(name) => ValidationError::missing_required_property(name),
+            Self::Unexpected(name) => ValidationError::unexpected_property(name),
+            Self::TypeName(name) => ValidationError::unexpected_type_name(&name),
+            Self::Recursive(name) => ValidationError::recursive_reference(name),
+        }
+    }
+}
+
+/// The first choice recorded at one union and the accepted values that chose differently.
+/// Phase 2 only visits accepted values, so the common choice needs no per-value entry.
+struct UnionChoices {
+    first: usize,
+    others: HashMap<*const Value, usize, AddrBuild>,
+}
+
+/// A definition, by its entry in the call's merged definition map, and an instance node, by
+/// address. Two names for clones of one definition are two entries.
+type DefPair = (*const description::PropertyTypeDef, *const Value);
+
+/// The members of an object instance in ascending order of their decoded names.
+type SortedMembers<'v> = Rc<[(&'v SmolStr, &'v Value)]>;
+
+/// What one validation call learns about its instance nodes, cached by node address: the sorted
+/// members of an object.
+///
+/// The caller keeps every instance node alive and unmoved while this cache exists, so an
+/// address always names the same node. The `'v` borrows make the compiler check that.
+#[derive(Debug, Default)]
+struct Instances<'v> {
+    members: HashMap<*const HashMap<SmolStr, Value>, SortedMembers<'v>, AddrBuild>,
+}
+
+impl<'v> Instances<'v> {
+    /// The members of `map`, sorted by name once per call.
+    fn members(&mut self, map: &'v HashMap<SmolStr, Value>) -> SortedMembers<'v> {
+        Rc::clone(self.members.entry(ptr::from_ref(map)).or_insert_with(|| {
+            let mut members: Vec<_> = map.iter().collect();
+            members.sort_unstable_by(|left, right| left.0.cmp(right.0));
+            members.into()
+        }))
+    }
+}
+
+/// The declared names of one object schema node.
+#[derive(Debug)]
+struct Declared<'s> {
+    /// Whether each property, by position, is the first declaration of its name. A name declared
+    /// twice is matched once, by its first declaration.
+    first: Box<[bool]>,
+    /// Every declared name.
+    names: HashSet<&'s str>,
+}
+
+#[cfg(test)]
+#[derive(Default, Debug, PartialEq)]
+struct FastPaths {
+    resolver_calls: usize,
+    cache_hits: usize,
+    definition_reads: usize,
+    accepts_singleton: usize,
+    builds_singleton: usize,
+    declared_lookups: usize,
+}
+
+/// The state of one validation call. `'s` borrows the schema (parameters and the merged type
+/// definitions), `'v` the argument values. Both outlive the walk, and neither changes while it
+/// exists, so the addresses its maps hold stay valid and distinct.
+struct Walk<'s, 'v> {
+    #[cfg(test)]
+    fast: FastPaths,
+    #[cfg(test)]
+    choice_oracle: HashMap<(*const PropertyType, *const Value), usize>,
+    type_defs: &'s TypeDefs,
+    /// A schema reference site and its target in this walk's immutable definitions, which may be
+    /// borrowed from the one scope that has definitions or merged from several.
+    last_def: Option<(&'s SmolStr, &'s description::PropertyTypeDef)>,
+    /// Phase 1's result for each `(definition, instance)` pair a `$ref` resolved.
+    memo: HashMap<DefPair, Result<(), Failure<'v>>, AddrBuild>,
+    /// The alternatives phase 1 chose, grouped by union schema node.
+    choices: HashMap<*const PropertyType, UnionChoices, AddrBuild>,
+    /// The `(definition, instance)` pairs whose `$ref` walk has not returned yet.
+    in_progress: HashSet<DefPair, AddrBuild>,
+    /// How many branching points enclose the current node: unions whose alternatives can walk
+    /// the same value and are trying one, and parameters whose name is declared more than once.
+    union_depth: usize,
+    /// Sorted object members, by instance node.
+    instances: Instances<'v>,
+    /// The declared names of each object schema node, by the address of its property list. Two
+    /// object nodes never share a non-empty list, and every empty list has the same, empty, entry.
+    declared: HashMap<*const [Property], Rc<Declared<'s>>, AddrBuild>,
+    /// The kinds of the alternatives of each union node that has a `$ref` alternative, by node
+    /// address. A `$ref`'s kind depends on the call's definitions, so it is worked out once per
+    /// call rather than once per visit.
+    kinds: HashMap<*const PropertyType, Option<Kinds>, AddrBuild>,
+}
+
+impl<'s, 'v> Walk<'s, 'v> {
+    /// [`Walk::new`] on the heap. Kept out of line, so the walk is not built in the caller's frame
+    /// first.
+    #[inline(never)]
+    fn boxed(type_defs: &'s TypeDefs) -> Box<Self> {
+        Box::new(Self::new(type_defs))
+    }
+
+    fn new(type_defs: &'s TypeDefs) -> Self {
+        Self {
+            #[cfg(test)]
+            fast: FastPaths::default(),
+            #[cfg(test)]
+            choice_oracle: HashMap::new(),
+            type_defs,
+            last_def: None,
+            memo: HashMap::default(),
+            choices: HashMap::default(),
+            in_progress: HashSet::default(),
+            union_depth: 0,
+            instances: Instances::default(),
+            declared: HashMap::default(),
+            kinds: HashMap::default(),
+        }
+    }
+
+    fn resolve(&mut self, name: &'s SmolStr) -> Option<&'s description::PropertyTypeDef> {
+        #[cfg(test)]
+        {
+            self.fast.resolver_calls += 1;
+        }
+        if let Some((last, def)) = self.last_def {
+            if ptr::eq(name, last) {
+                #[cfg(test)]
+                {
+                    self.fast.cache_hits += 1;
+                }
+                return Some(def);
             }
         }
-        (PropertyType::Datetime, Value::String(s)) => {
-            if !is_datetime(&s) {
-                Err(ValidationError::invalid_datetime_literal(&s))
-            } else {
-                Ok(TypedValue::Datetime(s))
+        #[cfg(test)]
+        {
+            self.fast.definition_reads += 1;
+        }
+        let def = self.type_defs.get(name)?;
+        self.last_def = Some((name, def));
+        Some(def)
+    }
+
+    /// Whether the alternatives of the union `node` accept pairwise disjoint JSON kinds (see
+    /// [`Direct`]), where a `$ref` alternative takes the kind of the node its definitions
+    /// lead to. Only a union that [`direct_kinds`] cannot decide from its own alternatives needs the
+    /// call's definitions ([`Walk::ref_kinds`]).
+    fn disjoint(&mut self, node: &'s PropertyType, types: &'s [PropertyType]) -> bool {
+        match direct_kinds(types) {
+            Direct::Disjoint => true,
+            Direct::Overlapping => false,
+            Direct::Refs => self.ref_kinds(node, types).is_some(),
+        }
+    }
+
+    /// The kind of each alternative of the union `node`, which has a `$ref` alternative, when each
+    /// alternative accepts one JSON kind and no two accept the same one (see [`disjoint_kinds`]),
+    /// with each `$ref` taking the kind of the node its definitions lead to. The answer depends
+    /// on the call's definitions, so it is worked out once per call and kept by node address.
+    #[inline(never)]
+    fn ref_kinds(&mut self, node: &'s PropertyType, types: &'s [PropertyType]) -> Option<Kinds> {
+        let defs = self.type_defs;
+        *self
+            .kinds
+            .entry(ptr::from_ref(node))
+            .or_insert_with(|| disjoint_kinds(types, |ty| ref_kind_bit(ty, defs)))
+    }
+
+    /// The declared names of the object node whose property list is `properties`, worked out
+    /// once per call and shared by both phases.
+    fn declared(&mut self, properties: &'s [Property]) -> Rc<Declared<'s>> {
+        #[cfg(test)]
+        {
+            self.fast.declared_lookups += 1;
+        }
+        let entry = self.declared.entry(ptr::from_ref(properties));
+        Rc::clone(entry.or_insert_with(|| {
+            let mut names = HashSet::with_capacity(properties.len());
+            let first = properties
+                .iter()
+                .map(|property| names.insert(property.name.as_str()))
+                .collect();
+            Rc::new(Declared { first, names })
+        }))
+    }
+
+    /// Validate the sorted arguments `args` against `types`: phase 1 for every declared
+    /// parameter in declared order, then the check for unexpected arguments in name order, then
+    /// phase 2.
+    fn parameters(
+        &mut self,
+        types: &'s description::Parameters,
+        args: &'v [(&'v str, Value)],
+    ) -> Result<HashMap<SmolStr, TypedValue>, Failure<'v>> {
+        #[cfg(test)]
+        visits::start_phase(1);
+        // Every declaration of a name is checked against the same argument, so below a name
+        // declared more than once a `$ref` can be reached more than once, as below a union.
+        let repeated = repeated_names(types);
+        let mut present = Vec::new();
+        for property in types.properties() {
+            let found = args
+                .binary_search_by(|(name, _)| (*name).cmp(property.name()))
+                .ok()
+                .and_then(|index| args.get(index));
+            match found {
+                Some((_, val)) => {
+                    let branching = repeated.contains(property.name());
+                    if branching {
+                        self.union_depth += 1;
+                    }
+                    let accepted = self.accepts(property.property_type(), val);
+                    if branching {
+                        self.union_depth -= 1;
+                    }
+                    accepted?;
+                    present.push((property, val));
+                }
+                None if property.is_required() => {
+                    return Err(Failure::MissingRequired(property.name().into()))
+                }
+                None => (),
             }
         }
-        (PropertyType::Duration, Value::String(s)) => {
-            if !is_duration(&s) {
-                Err(ValidationError::invalid_duration_literal(&s))
-            } else {
-                Ok(TypedValue::Duration(s))
-            }
-        }
-        (PropertyType::IpAddr, Value::String(s)) => {
-            if !is_ipaddr(&s) {
-                Err(ValidationError::invalid_ipaddr_literal(&s))
-            } else {
-                Ok(TypedValue::IpAddr(s))
-            }
-        }
-        (PropertyType::Null, Value::Null) => Ok(TypedValue::Null),
-        (PropertyType::Enum { variants }, Value::String(s)) => {
-            if !variants.contains(&s) {
-                Err(ValidationError::invalid_enum_variant(&s))
-            } else {
-                Ok(TypedValue::Enum(s))
-            }
-        }
-        (PropertyType::Array { element_ty }, Value::Array(vals)) => {
-            let vals = vals
-                .into_iter()
-                .map(|v| validate_property_type(element_ty, v, type_defs))
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok(TypedValue::Array(vals))
-        }
-        (PropertyType::Tuple { types }, Value::Array(vals)) => {
-            if types.len() != vals.len() {
-                return Err(ValidationError::wrong_tuple_size(types.len(), vals.len()));
-            }
-            let vals = vals
-                .into_iter()
-                .zip(types.iter())
-                .map(|(val, ty)| validate_property_type(ty, val, type_defs))
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok(TypedValue::Tuple(vals))
-        }
-        (PropertyType::Union { types }, val) => {
-            for (index, ty) in types.iter().enumerate() {
-                if let Ok(ty_val) = validate_property_type(ty, val.clone(), type_defs) {
-                    return Ok(TypedValue::Union {
-                        index,
-                        value: Box::new(ty_val),
-                    });
+        // With unique declarations, each present entry matches a distinct supplied key.
+        if !repeated.is_empty() || present.len() != args.len() {
+            let validated: HashSet<&str> = present
+                .iter()
+                .map(|(property, _)| property.name())
+                .collect();
+            for (name, _) in args {
+                if !validated.contains(name) {
+                    return Err(Failure::Unexpected(name));
                 }
             }
-            Err(ValidationError::InvalidValueForUnionType)
         }
-        (
+
+        #[cfg(test)]
+        visits::start_phase(2);
+        let mut props = HashMap::new();
+        #[cfg(test)]
+        let mut first = true;
+        for (property, val) in present {
+            #[cfg(test)]
+            if first {
+                table_order::before_build(props.capacity());
+            }
+            let ty_val = self.build(property.property_type(), val)?;
+            #[cfg(test)]
+            if first {
+                first = false;
+                table_order::before_insert(props.capacity());
+            }
+            props.insert(property.name.clone(), ty_val);
+        }
+        Ok(props)
+    }
+
+    // --------------------------------------------------------------------------------------------
+    // Phase 1: acceptance
+    // --------------------------------------------------------------------------------------------
+
+    /// Whether `node` accepts `val`.
+    ///
+    /// Each composite case is a separate function with a plain loop, so one nesting level of the
+    /// value uses a few small stack frames rather than one frame sized for every case.
+    fn accepts(&mut self, node: &'s PropertyType, val: &'v Value) -> Result<(), Failure<'v>> {
+        #[cfg(test)]
+        visits::enter(node);
+        match node {
+            PropertyType::Array { element_ty } => self.accepts_array(element_ty, val),
+            PropertyType::Tuple { types } => self.accepts_tuple(types, val),
+            PropertyType::Union { types } => self.accepts_union(node, types, val),
             PropertyType::Object {
                 properties,
                 additional_properties,
-            },
-            Value::Map(mut vals),
-        ) => {
-            let mut props = HashMap::new();
-            for property in properties {
-                match vals.remove(property.name()) {
-                    Some(v) => {
-                        let ty_val =
-                            validate_property_type(property.property_type(), v, type_defs)?;
-                        props.insert(property.name().to_smolstr(), ty_val);
-                    }
-                    None if property.is_required() => {
-                        return Err(ValidationError::missing_required_property(
-                            property.name().into(),
-                        ))
-                    }
-                    None => (),
-                }
-            }
-
-            let mut additional_props = HashMap::new();
-            for (name, v) in vals.into_iter() {
-                if !props.contains_key(&name) {
-                    match additional_properties {
-                        Some(ty) => {
-                            let ty_val = validate_property_type(ty, v, type_defs)?;
-                            additional_props.insert(name, ty_val);
-                        }
-                        None => return Err(ValidationError::unexpected_property(&name)),
-                    }
-                }
-            }
-            Ok(TypedValue::Object {
-                properties: props,
-                additional_properties: additional_props,
-                declared_shape: DeclaredObjectShape {
-                    property_names: properties.iter().map(|p| p.name().to_smolstr()).collect(),
-                    has_additional_properties: additional_properties.is_some(),
-                },
-            })
+            } => self.accepts_object(properties, additional_properties.as_deref(), val),
+            PropertyType::Ref { name } => self.accepts_ref(name, val),
+            _ => accepts_scalar(node, val),
         }
-        (PropertyType::Ref { name }, val) => match type_defs.get(name) {
-            Some(ty) => {
-                let ty_val = validate_property_type(ty.property_type(), val, type_defs)?;
-                Ok(TypedValue::Ref {
-                    name: name.clone(),
-                    val: Box::new(ty_val),
-                })
+    }
+
+    #[inline(never)]
+    fn accepts_array(
+        &mut self,
+        element: &'s PropertyType,
+        val: &'v Value,
+    ) -> Result<(), Failure<'v>> {
+        let Value::Array(items) = val else {
+            return Err(Failure::Type);
+        };
+        for item in items {
+            self.accepts(element, item)?;
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn accepts_tuple(
+        &mut self,
+        types: &'s [PropertyType],
+        val: &'v Value,
+    ) -> Result<(), Failure<'v>> {
+        let Value::Array(items) = val else {
+            return Err(Failure::Type);
+        };
+        if types.len() != items.len() {
+            return Err(Failure::TupleSize {
+                expected: types.len(),
+                found: items.len(),
+            });
+        }
+        for (item, ty) in items.iter().zip(types) {
+            self.accepts(ty, item)?;
+        }
+        Ok(())
+    }
+
+    /// First match: the first alternative, in declared order, that accepts the value. Its
+    /// index is remembered for phase 2, unless phase 2 can find it again from the value's kind
+    /// or by repeating a few scalar checks.
+    #[inline(never)]
+    fn accepts_union(
+        &mut self,
+        node: &'s PropertyType,
+        types: &'s [PropertyType],
+        val: &'v Value,
+    ) -> Result<(), Failure<'v>> {
+        // A union whose alternatives can walk the same value is a branching point. On the way
+        // out, that and the choice to remember are worked out again from the union node rather
+        // than kept, and the result stays where the call put it until it is returned, so the
+        // frame on the recursive path holds no more than before.
+        self.union_depth += usize::from(!self.disjoint(node, types));
+        for (index, ty) in types.iter().enumerate() {
+            let result = self.accepts(ty, val);
+            // A repeated `$ref` stops the call: no later alternative is tried.
+            if result.is_ok() || matches!(result, Err(Failure::Recursive(_))) {
+                self.leave_union(node, val, result.is_ok().then_some(index));
+                return result;
             }
-            None => Err(ValidationError::unexpected_type_name(name.as_str())),
+        }
+        self.leave_union(node, val, None);
+        Err(Failure::Union)
+    }
+
+    /// Leave the union `node`: undo its branching count, and remember the alternative phase 1
+    /// chose at `val`, if any, unless phase 2 can find it again. Kept out of line, so the union's
+    /// frame on the recursive path stays small.
+    #[inline(never)]
+    fn leave_union(&mut self, node: &'s PropertyType, val: &'v Value, chosen: Option<usize>) {
+        let types = alternatives(node);
+        let disjoint = self.disjoint(node, types);
+        self.union_depth -= usize::from(!disjoint);
+        if let Some(index) = chosen {
+            if remembers_choice(disjoint, types) {
+                #[cfg(test)]
+                self.choice_oracle
+                    .insert((ptr::from_ref(node), ptr::from_ref(val)), index);
+                let choices = self.choices.entry(ptr::from_ref(node)).or_insert_with(|| {
+                    #[cfg(test)]
+                    visits::stored_choice();
+                    UnionChoices {
+                        first: index,
+                        others: HashMap::default(),
+                    }
+                });
+                if index != choices.first {
+                    #[cfg(test)]
+                    visits::stored_choice();
+                    choices.others.insert(ptr::from_ref(val), index);
+                }
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn accepts_object(
+        &mut self,
+        properties: &'s [Property],
+        additional: Option<&'s PropertyType>,
+        val: &'v Value,
+    ) -> Result<(), Failure<'v>> {
+        let Value::Map(members) = val else {
+            return Err(Failure::Type);
+        };
+        if let Some((property, member)) = sole_declared_member(properties, members) {
+            #[cfg(test)]
+            {
+                self.fast.accepts_singleton += 1;
+            }
+            return self.accepts(&property.prop_type, member);
+        }
+        let declared = self.declared(properties);
+        let mut matched = 0;
+        for (property, &first) in properties.iter().zip(declared.first.iter()) {
+            let member = if first {
+                members.get(&property.name)
+            } else {
+                None
+            };
+            match member {
+                Some(member) => {
+                    self.accepts(&property.prop_type, member)?;
+                    matched += 1;
+                }
+                None if property.required => {
+                    return Err(Failure::MissingRequired(property.name.clone()))
+                }
+                None => (),
+            }
+        }
+        if matched == members.len() {
+            return Ok(());
+        }
+        // The other members, in ascending name order.
+        for &(name, member) in self.instances.members(members).iter() {
+            if declared.names.contains(name.as_str()) {
+                continue;
+            }
+            match additional {
+                Some(ty) => self.accepts(ty, member)?,
+                None => return Err(Failure::Unexpected(name.as_str())),
+            }
+        }
+        Ok(())
+    }
+
+    /// Resolve a `$ref` against the call's merged definitions, reusing the result for a
+    /// `(definition, instance)` pair seen before and stopping the call when the pair is already
+    /// being walked.
+    #[inline(never)]
+    fn accepts_ref(&mut self, name: &'s SmolStr, val: &'v Value) -> Result<(), Failure<'v>> {
+        let Some(def) = self.resolve(name) else {
+            return Err(Failure::TypeName(name.clone()));
+        };
+        if is_leaf(def.property_type()) {
+            // No child schema: no cycle can pass through it and nothing below it is repeated.
+            return self.accepts(def.property_type(), val);
+        }
+        let pair = (ptr::from_ref(def), ptr::from_ref(val));
+        // Below a branching point another path of this call can reach the pair, so its result is
+        // remembered. Elsewhere the pair is reached once, and only the cycle guard is needed.
+        let remembered = self.union_depth != 0;
+        if remembered {
+            if let Some(result) = self.memo.get(&pair) {
+                #[cfg(test)]
+                visits::memo_hit();
+                return result.clone();
+            }
+        }
+        if !self.in_progress.insert(pair) {
+            return Err(Failure::Recursive(name.clone()));
+        }
+        let result = self.accepts(def.property_type(), val);
+        self.in_progress.remove(&pair);
+        if remembered && !matches!(result, Err(Failure::Recursive(_))) {
+            #[cfg(test)]
+            visits::stored_memo();
+            self.memo.insert(pair, result.clone());
+        }
+        result
+    }
+
+    // --------------------------------------------------------------------------------------------
+    // Phase 2: typed values along the accepted path
+    // --------------------------------------------------------------------------------------------
+
+    /// The typed value of `val`, which phase 1 accepted against `node`. At each union it takes
+    /// the alternative phase 1 chose, so every `TypedValue` node is built once.
+    fn build(&mut self, node: &'s PropertyType, val: &'v Value) -> Result<TypedValue, Failure<'v>> {
+        #[cfg(test)]
+        visits::enter(node);
+        match node {
+            PropertyType::Array { element_ty } => self.build_array(element_ty, val),
+            PropertyType::Tuple { types } => self.build_tuple(types, val),
+            PropertyType::Union { types } => self.build_union(node, types, val),
+            PropertyType::Object {
+                properties,
+                additional_properties,
+            } => self.build_object(properties, additional_properties.as_deref(), val),
+            PropertyType::Ref { name } => self.build_ref(name, val),
+            _ => scalar_value(node, val).ok_or(Failure::Type),
+        }
+    }
+
+    #[inline(never)]
+    fn build_array(
+        &mut self,
+        element: &'s PropertyType,
+        val: &'v Value,
+    ) -> Result<TypedValue, Failure<'v>> {
+        let Value::Array(items) = val else {
+            return Err(Failure::Type);
+        };
+        let mut typed = Vec::with_capacity(items.len());
+        for item in items {
+            typed.push(self.build(element, item)?);
+        }
+        Ok(TypedValue::Array(typed))
+    }
+
+    #[inline(never)]
+    fn build_tuple(
+        &mut self,
+        types: &'s [PropertyType],
+        val: &'v Value,
+    ) -> Result<TypedValue, Failure<'v>> {
+        let Value::Array(items) = val else {
+            return Err(Failure::Type);
+        };
+        let mut typed = Vec::with_capacity(items.len());
+        for (item, ty) in items.iter().zip(types) {
+            typed.push(self.build(ty, item)?);
+        }
+        Ok(TypedValue::Tuple(typed))
+    }
+
+    /// The alternative phase 1 chose at a union: remembered, or found again from the value's kind
+    /// or by repeating the scalar checks. Kept out of line, so the union's frame stays small.
+    #[inline(never)]
+    fn chosen(
+        &mut self,
+        node: &'s PropertyType,
+        types: &'s [PropertyType],
+        val: &'v Value,
+    ) -> Option<usize> {
+        if let Some(choices) = self.choices.get(&ptr::from_ref(node)) {
+            let choice = choices
+                .others
+                .get(&ptr::from_ref(val))
+                .copied()
+                .unwrap_or(choices.first);
+            #[cfg(test)]
+            assert_eq!(
+                Some(&choice),
+                self.choice_oracle
+                    .get(&(ptr::from_ref(node), ptr::from_ref(val)))
+            );
+            return Some(choice);
+        }
+        #[cfg(test)]
+        assert!(!self
+            .choice_oracle
+            .contains_key(&(ptr::from_ref(node), ptr::from_ref(val))));
+        match direct_kinds(types) {
+            Direct::Disjoint => return kind_match(types, val, |_, ty| kind_bit(ty)).ok(),
+            Direct::Refs => {
+                if let Some(kinds) = self.ref_kinds(node, types) {
+                    let kind =
+                        |index: usize, _: &PropertyType| kinds.get(index).copied().unwrap_or(0);
+                    return kind_match(types, val, kind).ok();
+                }
+            }
+            Direct::Overlapping => (),
+        }
+        if all_plain_scalars(types) {
+            first_scalar_match(types, val).ok()
+        } else {
+            None
+        }
+    }
+
+    #[inline(never)]
+    fn build_union(
+        &mut self,
+        node: &'s PropertyType,
+        types: &'s [PropertyType],
+        val: &'v Value,
+    ) -> Result<TypedValue, Failure<'v>> {
+        let index = self.chosen(node, types, val).ok_or(Failure::Union)?;
+        let ty = types.get(index).ok_or(Failure::Union)?;
+        Ok(TypedValue::Union {
+            index,
+            value: Box::new(self.build(ty, val)?),
+        })
+    }
+
+    #[inline(never)]
+    fn build_object(
+        &mut self,
+        properties: &'s [Property],
+        additional: Option<&'s PropertyType>,
+        val: &'v Value,
+    ) -> Result<TypedValue, Failure<'v>> {
+        let Value::Map(members) = val else {
+            return Err(Failure::Type);
+        };
+        if let Some((property, member)) = sole_declared_member(properties, members) {
+            #[cfg(test)]
+            {
+                self.fast.builds_singleton += 1;
+            }
+            let value = self.build(&property.prop_type, member)?;
+            return Ok(TypedValue::Object {
+                properties: HashMap::from([(property.name.clone(), value)]),
+                additional_properties: HashMap::new(),
+                declared_shape: DeclaredObjectShape {
+                    property_names: vec![property.name.clone()],
+                    has_additional_properties: additional.is_some(),
+                },
+            });
+        }
+        self.build_object_general(properties, additional, members)
+    }
+
+    #[inline(never)]
+    fn build_object_general(
+        &mut self,
+        properties: &'s [Property],
+        additional: Option<&'s PropertyType>,
+        members: &'v HashMap<SmolStr, Value>,
+    ) -> Result<TypedValue, Failure<'v>> {
+        let declared = self.declared(properties);
+        // Each map starts with room for every entry it can get, so it never grows.
+        let mut props = HashMap::with_capacity(members.len().min(properties.len()));
+        for (property, &first) in properties.iter().zip(declared.first.iter()) {
+            if !first {
+                continue;
+            }
+            if let Some(member) = members.get(&property.name) {
+                let ty_val = self.build(&property.prop_type, member)?;
+                props.insert(property.name.clone(), ty_val);
+            }
+        }
+        let mut additional_props =
+            HashMap::with_capacity(members.len().saturating_sub(props.len()));
+        if props.len() < members.len() {
+            for (name, member) in members {
+                if declared.names.contains(name.as_str()) {
+                    continue;
+                }
+                let ty = additional.ok_or(Failure::Unexpected(name.as_str()))?;
+                let ty_val = self.build(ty, member)?;
+                additional_props.insert(name.clone(), ty_val);
+            }
+        }
+        Ok(TypedValue::Object {
+            properties: props,
+            additional_properties: additional_props,
+            declared_shape: DeclaredObjectShape {
+                property_names: properties.iter().map(|p| p.name.clone()).collect(),
+                has_additional_properties: additional.is_some(),
+            },
+        })
+    }
+
+    #[inline(never)]
+    fn build_ref(&mut self, name: &'s SmolStr, val: &'v Value) -> Result<TypedValue, Failure<'v>> {
+        let def = self
+            .resolve(name)
+            .ok_or_else(|| Failure::TypeName(name.clone()))?;
+        Ok(TypedValue::Ref {
+            name: name.clone(),
+            val: Box::new(self.build(def.property_type(), val)?),
+        })
+    }
+}
+
+fn sole_declared_member<'s, 'v>(
+    properties: &'s [Property],
+    members: &'v HashMap<SmolStr, Value>,
+) -> Option<(&'s Property, &'v Value)> {
+    let [property] = properties else {
+        return None;
+    };
+    if members.len() != 1 {
+        return None;
+    }
+    // A sparsely occupied table can take time proportional to its capacity to iterate.
+    if members.capacity() > 8 {
+        return None;
+    }
+    let (name, member) = members.iter().next()?;
+    (name == &property.name).then_some((property, member))
+}
+
+/// Whether every alternative is a plain scalar type (null, boolean, integer, float, number,
+/// string, unknown), whose check is a type test or a number parse. Phase 2 repeats those checks
+/// to find the alternative phase 1 chose instead of remembering it.
+fn all_plain_scalars(types: &[PropertyType]) -> bool {
+    types.iter().all(|ty| {
+        matches!(
+            ty,
+            PropertyType::Unknown
+                | PropertyType::Bool
+                | PropertyType::Integer
+                | PropertyType::Float
+                | PropertyType::Number
+                | PropertyType::String
+                | PropertyType::Null
+        )
+    })
+}
+
+/// The first alternative of `types` (all plain scalars) that accepts `val`: the one phase 1 chose.
+fn first_scalar_match<'v>(types: &[PropertyType], val: &'v Value) -> Result<usize, Failure<'v>> {
+    for (index, ty) in types.iter().enumerate() {
+        if accepts_scalar(ty, val).is_ok() {
+            return Ok(index);
+        }
+        // A failed repeat counts as a phase 2 visit, so the bound tests see the extra checks.
+        #[cfg(test)]
+        visits::enter(ty);
+    }
+    Err(Failure::Union)
+}
+
+/// The JSON kind a schema node accepts, as one bit, or 0 when it can accept more than one kind
+/// (a union, a `$ref`, unknown).
+fn kind_bit(ty: &PropertyType) -> u8 {
+    match ty {
+        PropertyType::Null => 1,
+        PropertyType::Bool => 2,
+        PropertyType::Integer | PropertyType::Float | PropertyType::Number => 4,
+        PropertyType::String
+        | PropertyType::Decimal
+        | PropertyType::Datetime
+        | PropertyType::Duration
+        | PropertyType::IpAddr
+        | PropertyType::Enum { .. } => 8,
+        PropertyType::Array { .. } | PropertyType::Tuple { .. } => 16,
+        PropertyType::Object { .. } => 32,
+        PropertyType::Union { .. } | PropertyType::Ref { .. } | PropertyType::Unknown => 0,
+    }
+}
+
+/// The JSON kind of a value, as the bit of [`kind_bit`].
+fn value_bit(val: &Value) -> u8 {
+    match val {
+        Value::Null => 1,
+        Value::Bool(_) => 2,
+        Value::Number(_) => 4,
+        Value::String(_) => 8,
+        Value::Array(_) => 16,
+        Value::Map(_) => 32,
+    }
+}
+
+/// The kind bit of a union alternative, as [`kind_bit`], except that a `$ref` takes the kind of
+/// the node its chain of definitions ends at. The chain is followed for at most as many steps as
+/// the call has definitions, so a cycle stops there. A missing definition, a union, unknown, or a
+/// cycle can accept any kind (0).
+///
+/// A `$ref` whose chain ends at a node of one kind refuses a value of another kind at that node's
+/// first type test, before it walks any child, and cannot reach itself again with the same value
+/// (that needs a path back with no child step, and a node of one kind has none). So it divides
+/// the kinds with the other alternatives exactly as that node would.
+fn ref_kind_bit(ty: &PropertyType, defs: &TypeDefs) -> u8 {
+    let mut ty = ty;
+    let mut steps = 0;
+    while let PropertyType::Ref { name } = ty {
+        if steps == defs.len() {
+            return 0;
+        }
+        steps += 1;
+        #[cfg(test)]
+        visits::resolve_step();
+        let Some(def) = defs.get(name) else {
+            return 0;
+        };
+        ty = def.property_type();
+    }
+    kind_bit(ty)
+}
+
+/// Whether a union alternative is a `$ref`.
+fn is_ref(ty: &PropertyType) -> bool {
+    matches!(ty, PropertyType::Ref { .. })
+}
+
+/// What a union's alternatives' kinds show before any `$ref` is followed. The kinds are disjoint
+/// when each alternative accepts one JSON kind and no two accept the same one: then a value gets
+/// past the first type check of one alternative at most, so phase 1's choice is the alternative
+/// of the value's kind, and no two alternatives walk the same value's children.
+enum Direct {
+    /// Disjoint, with no `$ref` alternative.
+    Disjoint,
+    /// Not disjoint whatever the `$ref` alternatives lead to: two other alternatives share a kind,
+    /// or one (a union, or a schema with no type) can accept any kind.
+    Overlapping,
+    /// Disjoint unless a `$ref` alternative shares a kind with another alternative or can accept
+    /// any kind, which only the call's definitions tell.
+    Refs,
+}
+
+/// [`Direct`] for `types`, in one pass over them.
+fn direct_kinds(types: &[PropertyType]) -> Direct {
+    let mut seen = 0;
+    let mut refs = false;
+    for ty in types {
+        let bit = kind_bit(ty);
+        if bit == 0 && is_ref(ty) {
+            refs = true;
+        } else if bit == 0 || seen & bit != 0 {
+            return Direct::Overlapping;
+        } else {
+            seen |= bit;
+        }
+    }
+    if refs {
+        Direct::Refs
+    } else {
+        Direct::Disjoint
+    }
+}
+
+/// The kind bit of each alternative of a union. There are six kinds, so a union whose
+/// alternatives' kinds are disjoint has at most six alternatives.
+type Kinds = [u8; 6];
+
+/// The kind of each alternative, by `kind`, when each alternative accepts one JSON kind and no
+/// two accept the same one (see [`Direct`]).
+fn disjoint_kinds(types: &[PropertyType], kind: impl Fn(&PropertyType) -> u8) -> Option<Kinds> {
+    let mut kinds = [0; 6];
+    let mut seen = 0;
+    for (index, ty) in types.iter().enumerate() {
+        let bit = kind(ty);
+        if bit == 0 || seen & bit != 0 {
+            return None;
+        }
+        seen |= bit;
+        // Six distinct bits fill the six slots, so a seventh alternative never gets here.
+        if let Some(slot) = kinds.get_mut(index) {
+            *slot = bit;
+        }
+    }
+    Some(kinds)
+}
+
+/// The alternatives of a union node.
+fn alternatives(node: &PropertyType) -> &[PropertyType] {
+    match node {
+        PropertyType::Union { types } => types,
+        _ => &[],
+    }
+}
+
+/// The alternative of `val`'s kind, in a union whose alternatives' kinds, by index and node, are
+/// given by `kind` and are disjoint.
+fn kind_match<'v>(
+    types: &[PropertyType],
+    val: &'v Value,
+    kind: impl Fn(usize, &PropertyType) -> u8,
+) -> Result<usize, Failure<'v>> {
+    let bit = value_bit(val);
+    for (index, ty) in types.iter().enumerate() {
+        if kind(index, ty) == bit {
+            return Ok(index);
+        }
+        // A failed kind test counts as a phase 2 visit, so the bound tests see it.
+        #[cfg(test)]
+        visits::enter(ty);
+    }
+    Err(Failure::Union)
+}
+
+/// Whether phase 1 remembers the alternative it chose at a union: not when phase 2 can find it
+/// again with a few checks per alternative (the union's kinds are disjoint, or all its
+/// alternatives are plain scalars).
+fn remembers_choice(disjoint: bool, types: &[PropertyType]) -> bool {
+    if disjoint {
+        return false;
+    }
+    if all_plain_scalars(types) {
+        return false;
+    }
+    true
+}
+
+/// The parameter names declared more than once.
+fn repeated_names(types: &description::Parameters) -> HashSet<&str> {
+    // A bounded scan avoids allocating a set for the common small declaration list.
+    // Wider schemas retain the linear hash-based duplicate check.
+    let properties = &types.properties;
+    if properties.len() <= 8 {
+        let mut repeated = HashSet::new();
+        for (index, property) in properties.iter().enumerate() {
+            if properties
+                .iter()
+                .take(index)
+                .any(|prior| prior.name() == property.name())
+            {
+                repeated.insert(property.name());
+            }
+        }
+        return repeated;
+    }
+    let mut seen = HashSet::new();
+    let mut repeated = HashSet::new();
+    for property in types.properties() {
+        if !seen.insert(property.name()) {
+            repeated.insert(property.name());
+        }
+    }
+    repeated
+}
+
+/// Whether a schema node has no child schema.
+fn is_leaf(ty: &PropertyType) -> bool {
+    !matches!(
+        ty,
+        PropertyType::Array { .. }
+            | PropertyType::Tuple { .. }
+            | PropertyType::Union { .. }
+            | PropertyType::Object { .. }
+            | PropertyType::Ref { .. }
+    )
+}
+
+/// Phase 1 for the cases with no child schema.
+fn accepts_scalar<'v>(ty: &PropertyType, val: &'v Value) -> Result<(), Failure<'v>> {
+    match (ty, val) {
+        (PropertyType::Unknown, _)
+        | (PropertyType::Bool, Value::Bool(_))
+        | (PropertyType::Number, Value::Number(_))
+        | (PropertyType::String, Value::String(_))
+        | (PropertyType::Null, Value::Null) => Ok(()),
+        (PropertyType::Integer, Value::Number(num)) => match num.to_i64() {
+            Some(_) => Ok(()),
+            None => Err(Failure::Integer(num.as_str())),
         },
-        (PropertyType::Unknown, val) => Ok(TypedValue::Unknown(val)),
-        _ => Err(ValidationError::InvalidValueForType),
+        (PropertyType::Float, Value::Number(num)) => match num.to_f64() {
+            Some(_) => Ok(()),
+            None => Err(Failure::Float(num.as_str())),
+        },
+        (PropertyType::Decimal, Value::String(s)) => {
+            if is_decimal(s) {
+                Ok(())
+            } else {
+                Err(Failure::Decimal(s))
+            }
+        }
+        (PropertyType::Datetime, Value::String(s)) => {
+            if is_datetime(s) {
+                Ok(())
+            } else {
+                Err(Failure::Datetime(s))
+            }
+        }
+        (PropertyType::Duration, Value::String(s)) => {
+            if is_duration(s) {
+                Ok(())
+            } else {
+                Err(Failure::Duration(s))
+            }
+        }
+        (PropertyType::IpAddr, Value::String(s)) => {
+            if is_ipaddr(s) {
+                Ok(())
+            } else {
+                Err(Failure::IpAddr(s))
+            }
+        }
+        (PropertyType::Enum { variants }, Value::String(s)) => {
+            if variants.contains(s) {
+                Ok(())
+            } else {
+                Err(Failure::EnumVariant(s))
+            }
+        }
+        _ => Err(Failure::Type),
+    }
+}
+
+/// Phase 2 for the cases with no child schema: the typed value of a scalar phase 1 accepted, or
+/// `None` where it would have refused the type.
+fn scalar_value(ty: &PropertyType, val: &Value) -> Option<TypedValue> {
+    Some(match (ty, val) {
+        (PropertyType::Unknown, val) => TypedValue::Unknown(val.clone()),
+        (PropertyType::Bool, Value::Bool(b)) => TypedValue::Bool(*b),
+        (PropertyType::Integer, Value::Number(num)) => TypedValue::Integer(num.to_i64()?),
+        (PropertyType::Float, Value::Number(num)) => TypedValue::Float(num.to_f64()?),
+        (PropertyType::Number, Value::Number(num)) => TypedValue::Number(num.clone()),
+        (PropertyType::String, Value::String(s)) => TypedValue::String(s.clone()),
+        (PropertyType::Decimal, Value::String(s)) => TypedValue::Decimal(s.clone()),
+        (PropertyType::Datetime, Value::String(s)) => TypedValue::Datetime(s.clone()),
+        (PropertyType::Duration, Value::String(s)) => TypedValue::Duration(s.clone()),
+        (PropertyType::IpAddr, Value::String(s)) => TypedValue::IpAddr(s.clone()),
+        (PropertyType::Null, Value::Null) => TypedValue::Null,
+        (PropertyType::Enum { .. }, Value::String(s)) => TypedValue::Enum(s.clone()),
+        _ => return None,
+    })
+}
+
+/// Test-only instrumentation of the validator: node visits counted by phase and memo hits, each
+/// with an optional bound that panics with the fixture's name as soon as a count passes it, and
+/// an optional log of visited node addresses.
+#[cfg(test)]
+pub(crate) mod visits {
+    use super::PropertyType;
+    use std::cell::{Cell, RefCell};
+
+    /// Counts for one call, or bounds on them.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) struct Counts {
+        pub(crate) phase1: u64,
+        pub(crate) phase2: u64,
+        pub(crate) memo_hits: u64,
+    }
+
+    impl Counts {
+        pub(crate) const ZERO: Self = Self {
+            phase1: 0,
+            phase2: 0,
+            memo_hits: 0,
+        };
+    }
+
+    thread_local! {
+        static COUNTS: Cell<Counts> = const { Cell::new(Counts::ZERO) };
+        static PHASE: Cell<u8> = const { Cell::new(1) };
+        static BOUND: RefCell<Option<(String, Counts)>> = const { RefCell::new(None) };
+        static LOG: RefCell<Option<Vec<usize>>> = const { RefCell::new(None) };
+    }
+
+    fn update(change: impl FnOnce(&mut Counts)) {
+        let mut counts = COUNTS.with(Cell::get);
+        change(&mut counts);
+        COUNTS.with(|c| c.set(counts));
+        BOUND.with(|bound| {
+            if let Some((name, bound)) = &*bound.borrow() {
+                if counts.phase1 > bound.phase1
+                    || counts.phase2 > bound.phase2
+                    || counts.memo_hits > bound.memo_hits
+                {
+                    panic!("{name}: counts {counts:?} passed the bound {bound:?}");
+                }
+            }
+        });
+    }
+
+    pub(crate) fn start_phase(phase: u8) {
+        PHASE.with(|p| p.set(phase));
+    }
+
+    pub(crate) fn enter(ty: &PropertyType) {
+        LOG.with(|log| {
+            if let Some(log) = log.borrow_mut().as_mut() {
+                log.push(std::ptr::from_ref(ty) as usize);
+            }
+        });
+        if PHASE.with(Cell::get) == 1 {
+            update(|c| c.phase1 += 1);
+        } else {
+            update(|c| c.phase2 += 1);
+        }
+    }
+
+    pub(crate) fn memo_hit() {
+        update(|c| c.memo_hits += 1);
+    }
+
+    /// What a call stored or followed: union choices and `$ref` results remembered, and the
+    /// `$ref` steps followed to find the kinds of union alternatives. Or bounds on them.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) struct Stores {
+        pub(crate) choices: u64,
+        pub(crate) memo: u64,
+        pub(crate) steps: u64,
+    }
+
+    impl Stores {
+        pub(crate) const ZERO: Self = Self {
+            choices: 0,
+            memo: 0,
+            steps: 0,
+        };
+    }
+
+    thread_local! {
+        static STORES: Cell<Stores> = const { Cell::new(Stores::ZERO) };
+        static STORE_BOUND: RefCell<Option<(String, Stores)>> = const { RefCell::new(None) };
+    }
+
+    fn store(change: impl FnOnce(&mut Stores)) {
+        let mut stores = STORES.with(Cell::get);
+        change(&mut stores);
+        STORES.with(|s| s.set(stores));
+        STORE_BOUND.with(|bound| {
+            if let Some((name, bound)) = &*bound.borrow() {
+                if stores.choices > bound.choices
+                    || stores.memo > bound.memo
+                    || stores.steps > bound.steps
+                {
+                    panic!("{name}: stores {stores:?} passed the bound {bound:?}");
+                }
+            }
+        });
+    }
+
+    pub(crate) fn stored_choice() {
+        store(|s| s.choices += 1);
+    }
+
+    pub(crate) fn stored_memo() {
+        store(|s| s.memo += 1);
+    }
+
+    pub(crate) fn resolve_step() {
+        store(|s| s.steps += 1);
+    }
+
+    /// Reset the stores and give them bounds, named `name` in the panic message.
+    pub(crate) fn bound_stores(name: &str, bound: Stores) {
+        STORES.with(|s| s.set(Stores::ZERO));
+        STORE_BOUND.with(|b| *b.borrow_mut() = Some((name.to_string(), bound)));
+    }
+
+    /// Return the stores since the last reset, then reset them and remove any bound.
+    pub(crate) fn take_stores() -> Stores {
+        STORE_BOUND.with(|b| *b.borrow_mut() = None);
+        STORES.with(|s| s.replace(Stores::ZERO))
+    }
+
+    /// Reset the counts and give them bounds, named `name` in the panic message.
+    pub(crate) fn bound(name: &str, bound: Counts) {
+        COUNTS.with(|c| c.set(Counts::ZERO));
+        BOUND.with(|b| *b.borrow_mut() = Some((name.to_string(), bound)));
+    }
+
+    /// Return the counts since the last reset, then reset them and remove any bound.
+    pub(crate) fn take() -> Counts {
+        BOUND.with(|b| *b.borrow_mut() = None);
+        COUNTS.with(|c| c.replace(Counts::ZERO))
+    }
+
+    /// Start logging the address of every visited node.
+    pub(crate) fn log() {
+        LOG.with(|log| *log.borrow_mut() = Some(Vec::new()));
+    }
+
+    /// Stop logging and return the addresses logged.
+    pub(crate) fn take_log() -> Vec<usize> {
+        LOG.with(|log| log.borrow_mut().take().unwrap_or_default())
     }
 }
 
@@ -367,5 +1490,59 @@ mod test {
         for (input, expected) in cases {
             assert_eq!(is_decimal(input), *expected, "is_decimal({input:?})");
         }
+    }
+}
+
+#[cfg(test)]
+mod table_order {
+    use crate::data::Input;
+    use crate::description::ToolDescription;
+    use std::cell::Cell;
+    use std::collections::HashMap;
+
+    thread_local! {
+        static BUILD: Cell<Option<usize>> = const { Cell::new(None) };
+        static INSERT: Cell<Option<usize>> = const { Cell::new(None) };
+    }
+
+    pub(super) fn before_build(capacity: usize) {
+        BUILD.with(|b| b.set(Some(capacity)));
+    }
+
+    pub(super) fn before_insert(capacity: usize) {
+        INSERT.with(|b| b.set(Some(capacity)));
+    }
+
+    fn take() -> (Option<usize>, Option<usize>) {
+        (BUILD.with(Cell::take), INSERT.with(Cell::take))
+    }
+
+    #[test]
+    fn result_table_is_empty_before_first_top_level_build() {
+        let tool = ToolDescription::from_json_str(
+            r#"{"name":"t","inputSchema":{"type":"object","properties":{"p":{"type":"array","items":{"anyOf":[{"type":"integer"},{"type":"string"},{"type":"boolean"}]}}},"required":["p"]}}"#,
+        )
+        .unwrap();
+        let input =
+            Input::from_json_str(r#"{"params":{"name":"t","arguments":{"p":[1,"a",true]}}}"#)
+                .unwrap();
+        take();
+        let typed = tool.validate_input(&input, HashMap::new()).unwrap();
+        assert!(typed.get_arg("p").is_some());
+        let (build, _) = take();
+        assert_eq!(build, Some(0), "capacity before first build, one key");
+
+        let tool = ToolDescription::from_json_str(
+            r#"{"name":"t","inputSchema":{"type":"object","properties":{"a":{"type":"integer"},"b":{"type":"integer"},"c":{"type":"integer"}}}}"#,
+        )
+        .unwrap();
+        let input =
+            Input::from_json_str(r#"{"params":{"name":"t","arguments":{"a":1,"b":2,"c":3}}}"#)
+                .unwrap();
+        take();
+        tool.validate_input(&input, HashMap::new()).unwrap();
+        let (build, insert) = take();
+        assert_eq!(build, Some(0), "capacity before first build, three keys");
+        assert_eq!(insert, Some(0), "capacity before first insert, three keys");
     }
 }

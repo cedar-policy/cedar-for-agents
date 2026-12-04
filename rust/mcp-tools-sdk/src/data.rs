@@ -175,7 +175,7 @@ impl From<&LocatedValue> for Value {
         } else if let Some(b) = val.get_bool() {
             Value::Bool(b)
         } else if let Some(num_str) = val.get_numeric_str() {
-            Value::Number(Number(num_str.to_smolstr()))
+            Value::Number(Number(SmolStr::from(num_str)))
         } else if let Some(s) = val.get_smolstr() {
             Value::String(s)
         } else if let Some(arr) = val.get_array() {

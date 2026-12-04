@@ -369,6 +369,16 @@ pub enum ValidationError {
         help = "Ensure input value matches expected type in MCP tool description"
     )]
     InvalidValueForType,
+
+    /// A `$ref` was resolved again for the same part of the value it was already being checked
+    /// against, so its definitions refer to themselves without stepping into an array element,
+    /// tuple element or object member. Validation stops at the first such `$ref`.
+    #[error("Type definition `{}` refers to itself without consuming any part of the value", .0.name())]
+    #[diagnostic(
+        code = "validation_error::recursive_reference",
+        help = "Ensure every `$ref` cycle in the MCP tool description passes through an array, tuple or object"
+    )]
+    RecursiveReference(RecursiveReferenceError),
 }
 
 impl ValidationError {
@@ -444,6 +454,11 @@ impl ValidationError {
             name: name.to_string(),
         })
     }
+
+    /// The `$ref` to the definition `name` repeated without consuming any part of the value.
+    pub(crate) fn recursive_reference(name: SmolStr) -> Self {
+        Self::RecursiveReference(RecursiveReferenceError { name })
+    }
 }
 
 #[derive(Debug, Error)]
@@ -484,4 +499,17 @@ pub(crate) struct UnexpectedPropertyError {
 #[derive(Debug)]
 pub(crate) struct UnexpectedTypeNameError {
     name: String,
+}
+
+/// Details of a [`ValidationError::RecursiveReference`] error.
+#[derive(Debug)]
+pub struct RecursiveReferenceError {
+    name: SmolStr,
+}
+
+impl RecursiveReferenceError {
+    /// The name of the definition whose `$ref` repeated, without the `#/$defs/` prefix.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
 }

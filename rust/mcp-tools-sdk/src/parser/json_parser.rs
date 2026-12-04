@@ -17,7 +17,7 @@
 use super::err::ParseError;
 use super::json_value::{LocatedString, LocatedValue};
 use super::loc::Loc;
-use super::tokenizer::{TokenKind, Tokenizer};
+use super::tokenizer::{Token, TokenKind, Tokenizer};
 use linked_hash_map::{Entry, LinkedHashMap};
 
 /// A Parser for JSON that lazily parses a stream of `LocatedValue`s
@@ -26,11 +26,76 @@ pub(crate) struct JsonParser {
     tokenizer: Tokenizer,
 }
 
+// `get_value`, `get_array` and `get_object` call each other once per nesting level of the input,
+// so their stack frames decide how deeply nested a document can be before the thread's stack
+// overflows. They keep only what the recursion needs; the other steps (building an error, an
+// object key, a scalar or the finished value, and inserting a member) run in helpers kept out of
+// line, so their temporaries do not enlarge the recursive frames.
 impl JsonParser {
     /// Create a new JSON Parser to parse the input string
     pub(crate) fn new(input: &str) -> Self {
         Self {
             tokenizer: Tokenizer::new(input),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn unexpected(token: Token, msg: &str) -> ParseError {
+        ParseError::unexpected_token(token.into_loc(), msg)
+    }
+
+    #[inline(never)]
+    fn object_key(token: Token) -> Result<LocatedString, ParseError> {
+        LocatedString::new(token.into_loc())
+    }
+
+    #[inline(never)]
+    fn insert_member(
+        items: &mut LinkedHashMap<LocatedString, LocatedValue>,
+        key: LocatedString,
+        value: LocatedValue,
+    ) -> Result<(), ParseError> {
+        // Check if duplicate value
+        match items.entry(key.clone()) {
+            Entry::Occupied(occ) => Err(ParseError::duplicate_key(
+                occ.key().as_loc().into(),
+                key.into_loc(),
+            )),
+            Entry::Vacant(vac) => {
+                vac.insert(value);
+                Ok(())
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn finish_object(
+        items: LinkedHashMap<LocatedString, LocatedValue>,
+        loc: &Loc,
+        token: &Token,
+    ) -> LocatedValue {
+        let start = loc.start();
+        let end = token.as_loc().end();
+        LocatedValue::new_object(items, loc.span((start, end - start)))
+    }
+
+    #[inline(never)]
+    fn finish_array(items: Vec<LocatedValue>, loc: &Loc, token: &Token) -> LocatedValue {
+        let start = loc.start();
+        let end = token.as_loc().end();
+        LocatedValue::new_array(items, loc.span((start, end - start)))
+    }
+
+    /// A value that is not an array or object, or `None` for any other token.
+    #[inline(never)]
+    fn scalar(token: &Token) -> Option<Result<LocatedValue, ParseError>> {
+        match token.kind() {
+            TokenKind::Null => Some(Ok(LocatedValue::new_null(token.clone().into_loc()))),
+            TokenKind::Bool(b) => Some(Ok(LocatedValue::new_bool(b, token.clone().into_loc()))),
+            TokenKind::Number => Some(Ok(LocatedValue::new_number(token.clone().into_loc()))),
+            TokenKind::String => Some(LocatedValue::new_string(token.clone().into_loc())),
+            _ => None,
         }
     }
 
@@ -43,56 +108,27 @@ impl JsonParser {
             match token.kind() {
                 TokenKind::String => {
                     maybe_empty = false;
-                    let key = LocatedString::new(token.into_loc())?;
+                    let key = Self::object_key(token)?;
                     let token = self.tokenizer.get_token()?;
                     if matches!(token.kind(), TokenKind::Colon) {
                         let value = self.get_value()?;
-                        // Check if duplicate value
-                        match items.entry(key.clone()) {
-                            Entry::Occupied(occ) => {
-                                return Err(ParseError::duplicate_key(
-                                    occ.key().as_loc().into(),
-                                    key.into_loc(),
-                                ))
-                            }
-                            Entry::Vacant(vac) => {
-                                vac.insert(value);
-                            }
-                        }
+                        Self::insert_member(&mut items, key, value)?;
                     } else {
-                        return Err(ParseError::unexpected_token(
-                            token.into_loc(),
-                            "Expected `:`",
-                        ));
+                        return Err(Self::unexpected(token, "Expected `:`"));
                     }
                     // Finished parsing key-value pair. Check for end or prepare for next key-value pair
                     let token = self.tokenizer.get_token()?;
                     match token.kind() {
                         TokenKind::ObjectEnd => {
-                            let start = loc.start();
-                            let end = token.as_loc().end();
-                            return Ok(LocatedValue::new_object(
-                                items,
-                                loc.span((start, end - start)),
-                            ));
+                            return Ok(Self::finish_object(items, loc, &token));
                         }
                         TokenKind::Comma => (),
-                        _ => {
-                            return Err(ParseError::unexpected_token(
-                                token.into_loc(),
-                                "Expected: `,` or `}`.",
-                            ))
-                        }
+                        _ => return Err(Self::unexpected(token, "Expected: `,` or `}`.")),
                     }
                 }
                 // Allow for an empty object
                 TokenKind::ObjectEnd if maybe_empty => {
-                    let start = loc.start();
-                    let end = token.as_loc().end();
-                    return Ok(LocatedValue::new_object(
-                        items,
-                        loc.span((start, end - start)),
-                    ));
+                    return Ok(Self::finish_object(items, loc, &token));
                 }
                 _ => {
                     let msg = if maybe_empty {
@@ -100,7 +136,7 @@ impl JsonParser {
                     } else {
                         "Expected: String."
                     };
-                    return Err(ParseError::unexpected_token(token.into_loc(), msg));
+                    return Err(Self::unexpected(token, msg));
                 }
             }
         }
@@ -114,28 +150,22 @@ impl JsonParser {
             let token = self.tokenizer.get_token()?;
 
             let item = match token.kind() {
-                TokenKind::Null => LocatedValue::new_null(token.into_loc()),
-                TokenKind::Bool(b) => LocatedValue::new_bool(b, token.into_loc()),
-                TokenKind::Number => LocatedValue::new_number(token.into_loc()),
-                TokenKind::String => LocatedValue::new_string(token.into_loc())?,
                 TokenKind::ArrayStart => self.get_array(token.as_loc())?,
                 TokenKind::ObjectStart => self.get_object(token.as_loc())?,
                 TokenKind::ArrayEnd if maybe_empty => {
-                    let start = loc.start();
-                    let end = token.as_loc().end();
-                    return Ok(LocatedValue::new_array(
-                        items,
-                        loc.span((start, end - start)),
-                    ));
+                    return Ok(Self::finish_array(items, loc, &token));
                 }
-                _ => {
-                    let msg = if maybe_empty {
-                        "Expected: `]` or value (i.e., null, Bool, Number, String, Array, or Object)."
-                    } else {
-                        "Expected: value (i.e., null, Bool, Number, String, Array, or Object)."
-                    };
-                    return Err(ParseError::unexpected_token(token.into_loc(), msg));
-                }
+                _ => match Self::scalar(&token) {
+                    Some(item) => item?,
+                    None => {
+                        let msg = if maybe_empty {
+                            "Expected: `]` or value (i.e., null, Bool, Number, String, Array, or Object)."
+                        } else {
+                            "Expected: value (i.e., null, Bool, Number, String, Array, or Object)."
+                        };
+                        return Err(Self::unexpected(token, msg));
+                    }
+                },
             };
             maybe_empty = false;
 
@@ -145,19 +175,9 @@ impl JsonParser {
             match token.kind() {
                 TokenKind::Comma => (),
                 TokenKind::ArrayEnd => {
-                    let start = loc.start();
-                    let end = token.as_loc().end();
-                    return Ok(LocatedValue::new_array(
-                        items,
-                        loc.span((start, end - start)),
-                    ));
+                    return Ok(Self::finish_array(items, loc, &token));
                 }
-                _ => {
-                    return Err(ParseError::unexpected_token(
-                        token.into_loc(),
-                        "Expected: `]` or `,`.",
-                    ))
-                }
+                _ => return Err(Self::unexpected(token, "Expected: `]` or `,`.")),
             }
         }
     }
@@ -166,16 +186,15 @@ impl JsonParser {
     pub(crate) fn get_value(&mut self) -> Result<LocatedValue, ParseError> {
         let token = self.tokenizer.get_token()?;
         match token.kind() {
-            TokenKind::Null => Ok(LocatedValue::new_null(token.into_loc())),
-            TokenKind::Bool(b) => Ok(LocatedValue::new_bool(b, token.into_loc())),
-            TokenKind::Number => Ok(LocatedValue::new_number(token.into_loc())),
-            TokenKind::String => LocatedValue::new_string(token.into_loc()),
             TokenKind::ArrayStart => self.get_array(token.as_loc()),
             TokenKind::ObjectStart => self.get_object(token.as_loc()),
-            _ => Err(ParseError::unexpected_token(
-                token.into_loc(),
-                "Expected: value (i.e., null, Bool, Number, String, Array, or Object).",
-            )),
+            _ => match Self::scalar(&token) {
+                Some(value) => value,
+                None => Err(Self::unexpected(
+                    token,
+                    "Expected: value (i.e., null, Bool, Number, String, Array, or Object).",
+                )),
+            },
         }
     }
 }
