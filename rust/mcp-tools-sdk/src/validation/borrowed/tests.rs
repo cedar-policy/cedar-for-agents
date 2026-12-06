@@ -99,6 +99,30 @@ fn unsupported_union_uses_ordinary_validation_before_any_borrowed_element() {
     });
 }
 
+#[test]
+fn checked_constraints_and_prefixes_reach_ordinary_validation() {
+    let cases = [
+        (
+            r#"{"type":"array","items":{"type":"integer","minimum":2}}"#,
+            "[2,1]",
+            "1",
+        ),
+        (
+            r#"{"type":"array","prefixItems":[{"type":"integer","minimum":2}],"items":{"type":"integer"}}"#,
+            "[1,3]",
+            "1",
+        ),
+    ];
+    for (schema, argument, expected_value) in cases {
+        check_both("{}", schema, argument, (1, 0), |result| {
+            assert!(
+                matches!(result, Err(ValidationError::ConstraintViolated(reason))
+                if reason.keyword() == "minimum" && reason.value() == expected_value)
+            );
+        });
+    }
+}
+
 fn check_indices(result: Result<&TypedValue, &ValidationError>, want: &[usize]) {
     let Ok(TypedValue::Array(items)) = result else {
         panic!("expected a typed array, got {result:?}")

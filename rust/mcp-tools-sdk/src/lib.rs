@@ -37,6 +37,7 @@
     clippy::too_long_first_doc_paragraph
 )]
 
+mod constraints;
 pub mod data;
 pub mod description;
 mod deserializer;

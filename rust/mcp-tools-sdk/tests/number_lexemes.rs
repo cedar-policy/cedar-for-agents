@@ -105,3 +105,24 @@ fn integer_errors_keep_the_original_token() {
         assert_eq!(error.to_string(), "Invalid Integer Literal: 1E+02");
     }
 }
+
+#[test]
+fn constraint_errors_keep_original_numbers_in_inputs_and_outputs() {
+    let schema = tool(r#"{"type":"object","properties":{"n":{"const":{"k":101}}}}"#);
+    let (input, output) = messages(r#"{"\u006e":{"\u006b":1E+02}}"#);
+    let errors = [
+        schema
+            .validate_input(&input, Default::default())
+            .unwrap_err(),
+        schema
+            .validate_output(&output, Default::default())
+            .unwrap_err(),
+    ];
+    for error in errors {
+        let mcp_tools_sdk::err::ValidationError::ConstraintViolated(detail) = error else {
+            panic!("expected const to refuse the object")
+        };
+        assert_eq!(detail.keyword(), "const");
+        assert_eq!(detail.value(), r#"{"k":1E+02}"#);
+    }
+}

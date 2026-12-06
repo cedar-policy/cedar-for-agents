@@ -3475,4 +3475,125 @@ mod test {
             .collect();
         assert_eq!(types, vec!["Test::CDRG26__foo_3a__3a_bar".to_string()]);
     }
+
+    // ---- Value constraints (mcp-tools-sdk value keywords, issue #244) ----
+
+    const BOUNDED_TOOL: &str = r#"{
+    "name": "test_tool",
+    "inputSchema": {
+        "type": "object",
+        "properties": { "x": { "type": "integer", "minimum": 0 } },
+        "required": ["x"]
+    },
+    "outputSchema": {
+        "type": "object",
+        "properties": { "y": { "type": "integer", "minimum": 0 } }
+    }
+}"#;
+
+    fn bounded_request(
+        config: SchemaGeneratorConfig,
+        input: &str,
+        output: Option<&str>,
+    ) -> Result<(Request, Entities), RequestGeneratorError> {
+        let request_generator = get_request_generator(config, BOUNDED_TOOL);
+        let input = Input::from_json_str(&format!(
+            r#"{{"params": {{"name": "test_tool", "arguments": {{"x": {input}}}}}}}"#
+        ))
+        .expect("Failed to parse input");
+        let output = output.map(|y| {
+            Output::from_json_str(&format!(
+                r#"{{"result": {{"structuredContent": {{"y": {y}}}}}}}"#
+            ))
+            .expect("Failed to parse output")
+        });
+        request_generator.generate_request(
+            r#"Test::user::"""#.parse::<EntityUID>().unwrap(),
+            r#"Test::resource::"""#.parse::<EntityUID>().unwrap(),
+            Context::empty(),
+            Entities::new(),
+            &input,
+            output.as_ref(),
+        )
+    }
+
+    fn constraint_details(err: &RequestGeneratorError) -> Option<(&str, &str)> {
+        match err {
+            RequestGeneratorError::MCPValidationError(
+                mcp_tools_sdk::err::ValidationError::ConstraintViolated(violation),
+            ) => Some((violation.keyword(), violation.value())),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn test_generate_request_checks_value_constraints() {
+        for include_outputs in [false, true] {
+            let config = || SchemaGeneratorConfig::default().include_outputs(include_outputs);
+            let err = bounded_request(config(), "-5", None).unwrap_err();
+            assert_eq!(
+                constraint_details(&err),
+                Some(("minimum", "-5")),
+                "include_outputs {include_outputs}"
+            );
+            assert!(bounded_request(config(), "5", None).is_ok());
+            // A supplied output is validated before the context is built, so an invalid output
+            // stops the request even when outputs are not put into the context.
+            let err = bounded_request(config(), "5", Some("-1")).unwrap_err();
+            assert_eq!(
+                constraint_details(&err),
+                Some(("minimum", "-1")),
+                "include_outputs {include_outputs}"
+            );
+            assert!(bounded_request(config(), "5", Some("0")).is_ok());
+        }
+    }
+
+    /// The `typeChoiceN` field the request carries for the union-typed input `u`.
+    fn chosen_alternative(tool: &str, arg: &str) -> String {
+        let request_generator = get_request_generator(SchemaGeneratorConfig::default(), tool);
+        let input = Input::from_json_str(&format!(
+            r#"{{"params": {{"name": "test_tool", "arguments": {{"u": {arg}}}}}}}"#
+        ))
+        .expect("Failed to parse input");
+        let (request, _) = request_generator
+            .generate_request(
+                r#"Test::user::"""#.parse::<EntityUID>().unwrap(),
+                r#"Test::resource::"""#.parse::<EntityUID>().unwrap(),
+                Context::empty(),
+                Entities::new(),
+                &input,
+                None,
+            )
+            .expect("Failed to generate request");
+        let Some(Context::Value(kvs)) = request.context() else {
+            panic!("expected a context value");
+        };
+        let Some(ValueKind::Record(input)) = kvs.get("input").map(Value::value_kind) else {
+            panic!("expected an input record");
+        };
+        let Some(ValueKind::Record(choice)) = input.get("u").map(Value::value_kind) else {
+            panic!("expected a union record");
+        };
+        let fields: Vec<String> = choice.keys().map(ToString::to_string).collect();
+        assert_eq!(fields.len(), 1, "{fields:?}");
+        fields.into_iter().next().unwrap_or_default()
+    }
+
+    #[test]
+    fn test_generate_request_later_alternative_after_constraint_failure() {
+        let alternatives = r#"[{"type": "integer", "minimum": 10}, {"type": "integer"}]"#;
+        for union in [
+            format!(r#"{{"anyOf": {alternatives}}}"#),
+            format!(r#"{{"oneOf": {alternatives}}}"#),
+            format!(r#"{{"type": {alternatives}}}"#),
+        ] {
+            let tool = format!(
+                r#"{{"name": "test_tool", "inputSchema": {{"type": "object", "properties": {{"u": {union}}}, "required": ["u"]}}}}"#
+            );
+            // 5 fails the first alternative's `minimum`, so the second one is chosen.
+            assert_eq!(chosen_alternative(&tool, "5"), "typeChoice1", "{union}");
+            assert_eq!(chosen_alternative(&tool, "10"), "typeChoice0", "{union}");
+        }
+    }
 }

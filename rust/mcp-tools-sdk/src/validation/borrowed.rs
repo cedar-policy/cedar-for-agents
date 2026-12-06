@@ -6,8 +6,8 @@
 //! chain. All other schemas use the ordinary validator before any array element is visited.
 
 use super::{description, AddrBuild, DeclaredObjectShape, Failure, SmolStr, TypeDefs, TypedValue};
+use crate::constraints::CheckedType as Schema;
 use crate::data::Value;
-use crate::description::PropertyType as Schema;
 use crate::err::ValidationError;
 use crate::parser::json_value::LocatedValue;
 use std::collections::{HashMap, HashSet};
@@ -20,16 +20,16 @@ type Def = description::PropertyTypeDef;
 type Active = HashSet<(*const Def, *const LocatedValue), AddrBuild>;
 
 fn parameter_schema(property: &description::Property) -> &Schema {
-    property.property_type()
+    &property.checked
 }
 
 fn definition_schema(def: &Def) -> &Schema {
-    def.property_type()
+    &def.checked
 }
 
 fn array_element(schema: &Schema) -> Option<&Schema> {
     match schema {
-        Schema::Array { element_ty } => Some(element_ty),
+        Schema::Array { element, prefix } if prefix.is_empty() => Some(element),
         _ => None,
     }
 }
@@ -37,7 +37,7 @@ fn array_element(schema: &Schema) -> Option<&Schema> {
 fn singleton(schema: &Schema) -> Option<(&SmolStr, bool, &Schema)> {
     let Schema::Object {
         properties,
-        additional_properties: None,
+        additional: None,
     } = schema
     else {
         return None;
@@ -45,7 +45,7 @@ fn singleton(schema: &Schema) -> Option<(&SmolStr, bool, &Schema)> {
     let [field] = properties.as_slice() else {
         return None;
     };
-    Some((&field.name, field.is_required(), field.property_type()))
+    Some((&field.name, field.required, &field.ty))
 }
 
 #[inline]

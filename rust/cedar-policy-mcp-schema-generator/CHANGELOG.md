@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 - `RequestGenerator::generate_request` can now fail with `mcp-tools-sdk`'s new `RecursiveReference` validation error, through `RequestGeneratorError::MCPValidationError`, for an argument or supplied tool result that reaches a `$ref` cycle consuming no part of the value, where it overflowed the stack before (a ring of definitions too long for the stack still overflows).
+- With `mcp-tools-sdk`'s value validation (#244), `RequestGenerator::generate_request` no longer builds a request when an argument, or a supplied tool result, fails a JSON Schema value keyword such as `minimum` or `maxLength`. A supplied result is validated even when `include_outputs` is off.
+- If an earlier alternative of an `anyOf`, a `oneOf` (which selects its first match) or an SDK `type` list fails one of its value keywords, a later alternative can be selected, which changes the `typeChoiceN` field in the request's context. A keyword beside the union itself rejects the value instead and never changes the index.
+- Some arguments or supplied results that reach such a `$ref` cycle now produce a request, because a value keyword fails before the cycle is reached.
+- Bounds are checked exactly on the JSON number. The request may still encode a `float` through `f64`, and with `numbers_as_decimal` every `float` and `number` as a decimal with 4 places, so a value that passed a bound (for example `0.09999` under `"exclusiveMaximum": 0.1`) can appear in the request at or past it (`0.1000`).
+- Breaking: `mcp-tools-sdk` now refuses to load a tool description whose value keyword is malformed (#244): a numeric bound that is not a number, such as `"minimum": "0"`, a number in a bound or in `const` outside the supported range, a count keyword such as `maxLength` that is not a whole number from 0 to 18446744073709551615 (for example `-1` or `1.5`), or a `uniqueItems` that is not a boolean. The CLI's `generate` and `authorize` commands then fail with the loader's `DeserializationError`, whose help line names the keyword, where they worked before. A value keyword written on the root `inputSchema` or `outputSchema` object is not read, so a malformed one there still loads. A description that loads generates the same Cedar schema as before.
 
 ## [0.9.0] - 2026-12-17
 

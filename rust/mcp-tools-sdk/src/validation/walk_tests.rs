@@ -28,6 +28,7 @@
 //! or scalar check it repeats to find a choice phase 1 did not remember.
 
 use super::visits::{self, Counts};
+use crate::constraints::CheckedType;
 use crate::data::{Input, TypedValue, Value};
 use crate::description::{Parameters, Property, PropertyType, PropertyTypeDef, ToolDescription};
 use crate::err::ValidationError;
@@ -75,20 +76,24 @@ fn value_nodes(val: &Value) -> u64 {
     }
 }
 
-/// Every `PropertyType` node under `ty`, `ty` included.
-fn nodes<'a>(ty: &'a PropertyType, out: &mut Vec<&'a PropertyType>) {
+/// Every `CheckedType` node under `ty`, `ty` included.
+fn nodes<'a>(ty: &'a CheckedType, out: &mut Vec<&'a CheckedType>) {
     out.push(ty);
     match ty {
-        PropertyType::Array { element_ty } => nodes(element_ty, out),
-        PropertyType::Tuple { types } | PropertyType::Union { types } => {
+        CheckedType::Constrained { inner, .. } => nodes(inner, out),
+        CheckedType::Array { element, prefix } => {
+            nodes(element, out);
+            prefix.iter().for_each(|ty| nodes(ty, out));
+        }
+        CheckedType::Tuple { types } | CheckedType::Union { types } => {
             types.iter().for_each(|ty| nodes(ty, out));
         }
-        PropertyType::Object {
+        CheckedType::Object {
             properties,
-            additional_properties,
+            additional,
         } => {
-            properties.iter().for_each(|p| nodes(&p.prop_type, out));
-            if let Some(ty) = additional_properties {
+            properties.iter().for_each(|p| nodes(&p.ty, out));
+            if let Some(ty) = additional {
                 nodes(ty, out);
             }
         }
@@ -99,19 +104,19 @@ fn nodes<'a>(ty: &'a PropertyType, out: &mut Vec<&'a PropertyType>) {
 /// The longest simple chain of `Ref` and `Union` nodes starting at `ty`, with no `Array`,
 /// `Tuple` or `Object` step between them.
 fn chain(
-    ty: &PropertyType,
+    ty: &CheckedType,
     defs: &HashMap<SmolStr, PropertyTypeDef>,
-    on_path: &mut HashSet<*const PropertyType>,
+    on_path: &mut HashSet<*const CheckedType>,
 ) -> u64 {
     let at = std::ptr::from_ref(ty);
-    if !matches!(ty, PropertyType::Ref { .. } | PropertyType::Union { .. }) || !on_path.insert(at) {
+    if !matches!(ty, CheckedType::Ref { .. } | CheckedType::Union { .. }) || !on_path.insert(at) {
         return 0;
     }
     let rest = match ty {
-        PropertyType::Ref { name } => defs
+        CheckedType::Ref { name } => defs
             .get(name)
-            .map_or(0, |def| chain(&def.prop_type, defs, on_path)),
-        PropertyType::Union { types } => types
+            .map_or(0, |def| chain(&def.checked, defs, on_path)),
+        CheckedType::Union { types } => types
             .iter()
             .map(|ty| chain(ty, defs, on_path))
             .max()
@@ -131,15 +136,15 @@ fn measures(
 ) -> Measures {
     let mut all = Vec::new();
     for property in params {
-        nodes(&property.prop_type, &mut all);
+        nodes(&property.checked, &mut all);
     }
     for def in defs.values() {
-        nodes(&def.prop_type, &mut all);
+        nodes(&def.checked, &mut all);
     }
     let u = all
         .iter()
         .filter_map(|ty| match ty {
-            PropertyType::Union { types } => Some(types.len() as u64),
+            CheckedType::Union { types } => Some(types.len() as u64),
             _ => None,
         })
         .max()
@@ -264,6 +269,7 @@ fn bounded(shape: &Shape) -> (Measures, Counts, Result<TypedValue, ValidationErr
         Counts {
             phase1,
             phase2: m.v * (m.l + m.u),
+            key_nodes: 0,
             memo_hits: phase1,
         },
     );
@@ -357,9 +363,9 @@ fn visit_counts_stay_within_their_bounds() {
 // ------------------------------------------------------------------------------------------------
 
 /// The alternatives of the union that is the type of parameter `p`.
-fn alternatives(tool: &ToolDescription) -> &[PropertyType] {
-    match &tool.inputs.properties[0].prop_type {
-        PropertyType::Union { types } => types,
+fn alternatives(tool: &ToolDescription) -> &[CheckedType] {
+    match &*tool.inputs.properties[0].checked {
+        CheckedType::Union { types } => types,
         other => panic!("not a union: {other:?}"),
     }
 }
@@ -638,6 +644,7 @@ fn a_parameter_name_declared_eight_times_stays_within_the_bounds() {
             Counts {
                 phase1,
                 phase2,
+                key_nodes: 0,
                 memo_hits: phase1,
             },
         );
@@ -1233,11 +1240,73 @@ fn a_branching_point_is_undone_for_the_next_parameter() {
     assert_eq!(visits::take_stores().memo, 0);
 }
 
+/// A `$ref` with value keywords beside it, and a `$ref` to a definition with value keywords, take
+/// the kind of the node their definitions lead to, as a plain `$ref` does: over an array, the
+/// union stores no choice and no `$ref` result, and the keywords still apply.
+#[test]
+fn a_ref_with_value_keywords_takes_the_kind_of_its_definition() {
+    let defs = r##"{
+        "O": {"type": "object", "properties": {"k0": {"type": "integer"}}},
+        "L": {"type": "array", "items": {"type": "integer"}},
+        "C": {"type": "object", "properties": {"k0": {"type": "integer"}}, "const": {"k0": 1}},
+        "M": {"type": "array", "items": {"type": "integer"}, "minItems": 1},
+        "D": {"$ref": "#/$defs/O", "const": {"k0": 1}}
+    }"##;
+    let cases = [
+        (
+            r##"{"anyOf": [{"$ref": "#/$defs/O", "const": {"k0": 1}}, {"type": "null"}]}"##,
+            r#"[{"k0": 1}, null, {"k0": 1}]"#,
+            "[U0(O:{k0: Integer(1)}), U1(Null), U0(O:{k0: Integer(1)})]",
+            r#"[{"k0": 2}]"#,
+        ),
+        (
+            r##"{"anyOf": [{"$ref": "#/$defs/L", "minItems": 1}, {"type": "null"}]}"##,
+            "[[1], null, [2]]",
+            "[U0(L:[Integer(1)]), U1(Null), U0(L:[Integer(2)])]",
+            "[[]]",
+        ),
+        (
+            r##"{"anyOf": [{"$ref": "#/$defs/C"}, {"type": "null"}]}"##,
+            r#"[{"k0": 1}, null, {"k0": 1}]"#,
+            "[U0(C:{k0: Integer(1)}), U1(Null), U0(C:{k0: Integer(1)})]",
+            r#"[{"k0": 2}]"#,
+        ),
+        (
+            r##"{"anyOf": [{"$ref": "#/$defs/M"}, {"type": "null"}]}"##,
+            "[[1], null, [2]]",
+            "[U0(M:[Integer(1)]), U1(Null), U0(M:[Integer(2)])]",
+            "[[]]",
+        ),
+        (
+            r##"{"anyOf": [{"$ref": "#/$defs/D"}, {"type": "null"}]}"##,
+            r#"[{"k0": 1}, null, {"k0": 1}]"#,
+            "[U0(D:O:{k0: Integer(1)}), U1(Null), U0(D:O:{k0: Integer(1)})]",
+            r#"[{"k0": 2}]"#,
+        ),
+    ];
+    for (items, arg, want, refused) in cases {
+        let tool = array_tool(defs, items);
+        let got = stored(&tool, arg);
+        assert_eq!(
+            got.result.as_deref().ok(),
+            Some(want),
+            "{items}: {:?}",
+            got.result
+        );
+        assert_eq!((got.stores.choices, got.stores.memo), (0, 0), "{items}");
+        assert_matches!(
+            stored(&tool, refused).result,
+            Err(ValidationError::InvalidValueForUnionType),
+            "{items}"
+        );
+    }
+}
 #[test]
 fn repeated_ref_resolves_its_name_once() {
     let defs = caller_defs(r#"{"B":{"type":"boolean"}}"#);
-    let schema = PropertyType::Array {
-        element_ty: Box::new(PropertyType::Ref { name: "B".into() }),
+    let schema = CheckedType::Array {
+        element: Box::new(CheckedType::Ref { name: "B".into() }),
+        prefix: Vec::new(),
     };
     let input = Value::Array(vec![
         Value::Bool(true),
@@ -1270,7 +1339,7 @@ fn repeated_ref_resolves_its_name_once() {
 
 #[test]
 fn ref_cache_obeys_site_and_call_scope() {
-    let sites = ["X", "X", "Y", "Missing"].map(|name| PropertyType::Ref { name: name.into() });
+    let sites = ["X", "X", "Y", "Missing"].map(|name| CheckedType::Ref { name: name.into() });
     let defs = caller_defs(r#"{"X":{"type":"boolean"},"Y":{"type":"string"}}"#);
     let boolean = Value::Bool(true);
     let string = Value::String("v".into());
@@ -1326,9 +1395,9 @@ fn one_declared_member_builds_the_same_object() {
                 } else {
                     obj
                 };
-                let schema = PropertyType::Array {
+                let schema = CheckedType::plain(&PropertyType::Array {
                     element_ty: Box::new(element_ty),
-                };
+                });
                 let input = Value::Array(
                     [false, true, false]
                         .map(|b| Value::Map(HashMap::from([("a".into(), Value::Bool(b))])))
@@ -1378,7 +1447,7 @@ fn one_declared_member_builds_the_same_object() {
         }
     }
     let defs = HashMap::new();
-    let schema = singleton_object(true, false);
+    let schema = CheckedType::plain(&singleton_object(true, false));
     let input = Value::Map(HashMap::from([("a".into(), Value::Null)]));
     let mut walk = super::Walk::new(&defs);
     assert!(matches!(
@@ -1393,6 +1462,48 @@ fn one_declared_member_builds_the_same_object() {
         ),
         (1, 0, 0)
     );
+    let defs = caller_defs(
+        r#"{"O": {"type": "object", "properties": {"a": {"type": "integer", "minimum": 5}}, "const": {"a": 7}}}"#,
+    );
+    let schema = &defs["O"].checked;
+    let member = |arg: &str| {
+        let input = Input::from_json_str(&call(arg)).unwrap();
+        let (_, value) = input.get_args().find(|(name, _)| *name == "p").unwrap();
+        value.to_owned()
+    };
+    let (low, other, seven) = (
+        member(r#"{"a": 1}"#),
+        member(r#"{"a": 6}"#),
+        member(r#"{"a": 7}"#),
+    );
+    let mut walk = super::Walk::new(&defs);
+    assert!(matches!(
+        walk.accepts(schema, &low),
+        Err(super::Failure::Constraint {
+            keyword: "minimum",
+            value: Value::Number(_)
+        })
+    ));
+    assert!(matches!(
+        walk.accepts(schema, &other),
+        Err(super::Failure::Constraint {
+            keyword: "const",
+            value: Value::Map(_)
+        })
+    ));
+    walk.accepts(schema, &seven).unwrap();
+    assert_eq!(
+        shape(&walk.build(schema, &seven).unwrap()),
+        "{a: Integer(7)}"
+    );
+    assert_eq!(
+        (
+            walk.fast.accepts_singleton,
+            walk.fast.builds_singleton,
+            walk.fast.declared_lookups
+        ),
+        (3, 1, 0)
+    );
 }
 
 #[test]
@@ -1402,12 +1513,13 @@ fn object_misses_use_declared_order() {
     if let PropertyType::Object { properties, .. } = &mut duplicate {
         properties.push(Property::new("a".into(), true, PropertyType::Bool, None));
     }
-    let empty = PropertyType::Object {
+    let duplicate = CheckedType::plain(&duplicate);
+    let empty = CheckedType::plain(&PropertyType::Object {
         properties: vec![],
         additional_properties: None,
-    };
-    let required = singleton_object(true, false);
-    let optional = singleton_object(false, true);
+    });
+    let required = CheckedType::plain(&singleton_object(true, false));
+    let optional = CheckedType::plain(&singleton_object(false, true));
     let extra = Value::Map(HashMap::from([("x".into(), Value::String("v".into()))]));
     let a = Value::Map(HashMap::from([("a".into(), Value::Bool(true))]));
     let none = Value::Map(HashMap::new());
@@ -1476,7 +1588,7 @@ fn object_misses_use_declared_order() {
 
 #[test]
 fn large_capacity_singleton_uses_general_path() {
-    let schema = singleton_object(true, false);
+    let schema = CheckedType::plain(&singleton_object(true, false));
     let defs = HashMap::new();
     let mut members = HashMap::with_capacity(64);
     members.insert("a".into(), Value::Bool(true));
@@ -1511,6 +1623,135 @@ fn large_capacity_singleton_uses_general_path() {
     let none = Value::Map(HashMap::new());
     assert!(
         matches!(walk.accepts(&schema,&none),Err(super::Failure::MissingRequired(n)) if n=="a")
+    );
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    target_os = "linux",
+    target_env = "gnu"
+))]
+#[test]
+fn ref_cache_fits_the_walk_allocation_budget() {
+    use std::mem::{size_of, size_of_val};
+
+    let defs = HashMap::new();
+    let walk = super::Walk::new(&defs);
+    assert_eq!(size_of_val(&walk.last_def), size_of::<usize>());
+
+    // The test build adds these three word-aligned fields. On this target they occupy whole
+    // words with no inter-field padding. The release Walk was measured at 248 bytes with rustc
+    // 1.99.1 on x86_64 GNU, a release build, which keeps the walk in glibc's 256-byte size class.
+    // If this fails after a toolchain update, remeasure the release size and its allocator size
+    // class before changing the bound.
+    let instrumentation = size_of_val(&walk.fast)
+        + size_of_val(&walk.choice_oracle)
+        + size_of_val(&walk.entry_allocations);
+    assert!(
+        size_of_val(&walk) <= 248 + instrumentation,
+        "instrumented Walk is {} bytes, including {} bytes of test fields",
+        size_of_val(&walk),
+        instrumentation
+    );
+}
+
+#[test]
+fn ref_cache_allocates_only_after_success() {
+    let defs = caller_defs(r#"{"X":{"type":"boolean"}}"#);
+    let parsed = Input::from_json_str(&call("[1,null,2]")).unwrap();
+    let array = parsed.get_args().next().unwrap().1.to_owned();
+    let schema = CheckedType::Array {
+        element: Box::new(CheckedType::Union {
+            types: vec![CheckedType::Integer, CheckedType::Null],
+        }),
+        prefix: Vec::new(),
+    };
+    let missing = CheckedType::Ref {
+        name: "Missing".into(),
+    };
+    let known = CheckedType::Ref { name: "X".into() };
+    let mut walk = super::Walk::new(&defs);
+    assert!(walk.last_def.is_none());
+    assert_eq!(walk.entry_allocations, 0);
+    assert!(walk.accepts(&schema, &array).is_ok());
+    assert_eq!(
+        shape(&walk.build(&schema, &array).unwrap()),
+        "[U0(Integer(1)), U1(Null), U0(Integer(2))]"
+    );
+    assert!(walk.last_def.is_none());
+    assert_eq!((walk.entry_allocations, walk.fast.definition_reads), (0, 0));
+    assert!(
+        matches!(walk.accepts(&missing,&Value::Bool(true)),Err(super::Failure::TypeName(n)) if n=="Missing")
+    );
+    assert!(walk.last_def.is_none());
+    assert_eq!((walk.entry_allocations, walk.fast.definition_reads), (0, 1));
+    assert!(walk.accepts(&known, &Value::Bool(true)).is_ok());
+    assert_eq!(
+        shape(&walk.build(&known, &Value::Bool(true)).unwrap()),
+        "X:Bool(true)"
+    );
+    assert!(walk.last_def.is_some());
+    assert_eq!((walk.entry_allocations, walk.fast.definition_reads), (1, 2));
+}
+
+#[test]
+fn ref_cache_reuses_storage_and_scope() {
+    let sites = ["X", "Y", "X", "Missing"].map(|name| CheckedType::Ref { name: name.into() });
+    let boolean = Value::Bool(true);
+    let string = Value::String("v".into());
+    let defs = caller_defs(r#"{"X":{"type":"boolean"},"Y":{"type":"string"}}"#);
+    let mut walk = super::Walk::new(&defs);
+    assert!(walk.last_def.is_none());
+    for (index, value, expected, reads, hits) in [
+        (0, &boolean, "X:Bool(true)", 1, 1),
+        (0, &boolean, "X:Bool(true)", 1, 3),
+        (1, &string, "Y:String(\"v\")", 2, 4),
+        (2, &boolean, "X:Bool(true)", 3, 5),
+        (0, &boolean, "X:Bool(true)", 4, 6),
+    ] {
+        assert!(walk.accepts(&sites[index], value).is_ok());
+        assert_eq!(shape(&walk.build(&sites[index], value).unwrap()), expected);
+        assert_eq!(
+            (
+                walk.entry_allocations,
+                walk.fast.definition_reads,
+                walk.fast.cache_hits
+            ),
+            (1, reads, hits)
+        );
+    }
+    assert!(
+        matches!(walk.accepts(&sites[3],&boolean),Err(super::Failure::TypeName(n)) if n=="Missing")
+    );
+    assert_eq!(
+        shape(&walk.build(&sites[0], &boolean).unwrap()),
+        "X:Bool(true)"
+    );
+    assert_eq!(
+        (
+            walk.entry_allocations,
+            walk.fast.definition_reads,
+            walk.fast.cache_hits
+        ),
+        (1, 5, 7)
+    );
+    let changed = caller_defs(r#"{"X":{"type":"string"}}"#);
+    let mut next = super::Walk::new(&changed);
+    assert!(next.last_def.is_none());
+    assert_eq!(next.entry_allocations, 0);
+    assert!(next.accepts(&sites[0], &string).is_ok());
+    assert_eq!(
+        shape(&next.build(&sites[0], &string).unwrap()),
+        "X:String(\"v\")"
+    );
+    assert_eq!(
+        (
+            next.entry_allocations,
+            next.fast.definition_reads,
+            next.fast.cache_hits
+        ),
+        (1, 1, 1)
     );
 }
 

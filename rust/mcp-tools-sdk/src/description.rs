@@ -19,7 +19,9 @@
 use smol_str::{SmolStr, ToSmolStr};
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
 
+use super::constraints::CheckedType;
 use super::data::{self, Input, Output};
 use super::deserializer;
 use super::err::{DeserializationError, ValidationError};
@@ -95,12 +97,49 @@ pub enum PropertyType {
 
 /// Representation of an input (or output) `Property`
 /// I.e., an attribute of an JSON Object Schema type
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Clone)]
 pub struct Property {
     pub(crate) name: SmolStr,
     pub(crate) description: Option<String>,
     pub(crate) required: bool,
     pub(crate) prop_type: PropertyType,
+    /// The validator's view of `prop_type`, with the value constraints read from the JSON Schema.
+    /// Left out of `Debug`, equality and hashing, which cover only the public fields. Shared, not
+    /// copied, when the property is cloned or placed in a parent object.
+    pub(crate) checked: Arc<CheckedType>,
+}
+
+// `Debug`, `PartialEq`, `Eq` and `Hash` are written out so that they cover exactly the fields above
+// `checked`, in declaration order, as the derived impls did before `checked` existed.
+impl std::fmt::Debug for Property {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Property")
+            .field("name", &self.name)
+            .field("description", &self.description)
+            .field("required", &self.required)
+            .field("prop_type", &self.prop_type)
+            .finish()
+    }
+}
+
+impl PartialEq for Property {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name
+            && self.description == other.description
+            && self.required == other.required
+            && self.prop_type == other.prop_type
+    }
+}
+
+impl Eq for Property {}
+
+impl std::hash::Hash for Property {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.name.hash(state);
+        self.description.hash(state);
+        self.required.hash(state);
+        self.prop_type.hash(state);
+    }
 }
 
 impl Property {
@@ -111,11 +150,24 @@ impl Property {
         prop_type: PropertyType,
         description: Option<String>,
     ) -> Self {
+        let checked = Arc::new(CheckedType::plain(&prop_type));
+        Self::with_checked(name, required, prop_type, description, checked)
+    }
+
+    /// Create a new `Property` whose validator type `checked` was built from its JSON Schema.
+    pub(crate) fn with_checked(
+        name: SmolStr,
+        required: bool,
+        prop_type: PropertyType,
+        description: Option<String>,
+        checked: Arc<CheckedType>,
+    ) -> Self {
         Self {
             name,
             description,
             required,
             prop_type,
+            checked,
         }
     }
 
@@ -141,20 +193,47 @@ impl Property {
 }
 
 /// Representation of a `TypeDef` used for defining `Property`s
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct PropertyTypeDef {
     pub(crate) name: SmolStr,
     pub(crate) prop_type: PropertyType,
     pub(crate) description: Option<String>,
+    /// The validator's view of `prop_type`, with the value constraints read from the JSON Schema.
+    /// Left out of `Debug`, which covers only the public fields. Shared, not copied, when the
+    /// definition is cloned.
+    pub(crate) checked: Arc<CheckedType>,
+}
+
+// Written out so that it prints exactly the fields above `checked`, as the derived impl did.
+impl std::fmt::Debug for PropertyTypeDef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PropertyTypeDef")
+            .field("name", &self.name)
+            .field("prop_type", &self.prop_type)
+            .field("description", &self.description)
+            .finish()
+    }
 }
 
 impl PropertyTypeDef {
     /// Create a new `PropertyTypeDef` from its components
     pub fn new(name: SmolStr, prop_type: PropertyType, description: Option<String>) -> Self {
+        let checked = Arc::new(CheckedType::plain(&prop_type));
+        Self::with_checked(name, prop_type, description, checked)
+    }
+
+    /// Create a new `PropertyTypeDef` whose validator type `checked` was built from its JSON Schema.
+    pub(crate) fn with_checked(
+        name: SmolStr,
+        prop_type: PropertyType,
+        description: Option<String>,
+        checked: Arc<CheckedType>,
+    ) -> Self {
         Self {
             name,
             prop_type,
             description,
+            checked,
         }
     }
 

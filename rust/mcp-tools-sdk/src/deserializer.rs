@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+use super::constraints::{CheckedProperty, CheckedType};
 use super::data::{Input, Output};
 use super::description::{
     Parameters, Property, PropertyType, PropertyTypeDef, ServerDescription, ToolDescription,
@@ -25,6 +26,7 @@ use linked_hash_map::LinkedHashMap;
 use smol_str::SmolStr;
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 /// Deserialize an MCP `tools/list` json response into a `ServerDescription`
 #[expect(clippy::needless_pass_by_value, reason = "Better interface.")]
@@ -174,8 +176,11 @@ fn typedefs_from_json_value(
             .map(|(name, val)| {
                 let name = name.to_smolstr();
                 let description = val.get("description").and_then(|desc| desc.get_string());
-                property_type_from_json_value(val).map(|ptype| {
-                    (name.clone(), PropertyTypeDef::new(name, ptype, description))
+                schema_from_json_value(val).map(|(ptype, checked)| {
+                    (
+                        name.clone(),
+                        PropertyTypeDef::with_checked(name, ptype, description, Arc::new(checked)),
+                    )
                 })
             })
             .collect::<Result<_, _>>()
@@ -184,6 +189,7 @@ fn typedefs_from_json_value(
     Ok(type_defs)
 }
 
+#[inline(never)]
 fn required_from_json_value(
     json_value: Option<&LocatedValue>,
     content_type: ContentType,
@@ -223,14 +229,15 @@ fn properties_from_json_value(
     json_value
         .map(|json_value| {
             if let Some(props_obj) = json_value.get_object() {
-                props_obj
-                    .iter()
-                    .map(|(name, ptype_json)| {
-                        let name = name.to_smolstr();
-                        let required = required.contains(&name);
-                        property_from_json_value(ptype_json, name, required)
-                    })
-                    .collect::<Result<_, _>>()
+                // A plain loop rather than an iterator adapter: loading recurses through here
+                // once per nested object, and the loop keeps that level's stack frames small.
+                let mut properties = Vec::with_capacity(props_obj.len());
+                for (name, ptype_json) in props_obj {
+                    let name = name.to_smolstr();
+                    let required = required.contains(&name);
+                    properties.push(property_from_json_value(ptype_json, name, required)?);
+                }
+                Ok(properties)
             } else if json_value.get_bool() == Some(false) {
                 Ok(Vec::new())
             } else {
@@ -249,7 +256,21 @@ fn property_from_json_value(
     name: SmolStr,
     required: bool,
 ) -> Result<Property, DeserializationError> {
-    let description = json_value
+    let description = property_description(json_value)?;
+    let (prop_type, checked) = schema_from_json_value(json_value)?;
+    Ok(Property::with_checked(
+        name,
+        required,
+        prop_type,
+        description,
+        Arc::new(checked),
+    ))
+}
+
+/// The `description` of a property's schema object, if it has one.
+#[inline(never)]
+fn property_description(json_value: &LocatedValue) -> Result<Option<String>, DeserializationError> {
+    json_value
         .get("description")
         .map(|desc_json| {
             desc_json.get_string().ok_or_else(|| {
@@ -260,161 +281,363 @@ fn property_from_json_value(
                 )
             })
         })
-        .transpose()?;
-    Ok(Property::new(
-        name,
-        required,
-        property_type_from_json_value(json_value)?,
-        description,
-    ))
+        .transpose()
+}
+
+/// A schema node as the public [`PropertyType`] and the validator's [`CheckedType`], built in the
+/// same walk. The public half is built exactly as before value keywords were checked.
+type Schema = (PropertyType, CheckedType);
+
+/// `property_from_json_value`, for tests of other modules.
+#[cfg(test)]
+pub(crate) fn test_property_from_json_value(
+    json_value: &LocatedValue,
+    name: SmolStr,
+    required: bool,
+) -> Result<Property, DeserializationError> {
+    property_from_json_value(json_value, name, required)
 }
 
 /// Extract the `PropertyType` from a json value.
+#[cfg(test)]
 fn property_type_from_json_value(
     json_value: &LocatedValue,
 ) -> Result<PropertyType, DeserializationError> {
+    schema_from_json_value(json_value).map(|(ptype, _)| ptype)
+}
+
+/// The constraint-free `Schema` of a public type with no children (scalars and enums).
+fn leaf(ptype: PropertyType) -> Schema {
+    let checked = CheckedType::plain(&ptype);
+    (ptype, checked)
+}
+
+/// A new `CheckedType` node built by the loader from its children.
+fn built(checked: CheckedType) -> CheckedType {
+    #[cfg(test)]
+    crate::constraints::node_counter::built();
+    checked
+}
+
+/// Extract the `PropertyType` and its `CheckedType` from a json value. The node's own value
+/// keywords are read after its type, so a type error is still reported first.
+///
+/// Loading recurses through this function once per schema level, so it does as little as it can:
+/// the branch is picked in [`schema_of_object`] and each branch is a separate function, none of
+/// them inlined here, so a level's stack frames hold only what the branch it takes needs.
+fn schema_from_json_value(json_value: &LocatedValue) -> Result<Schema, DeserializationError> {
     // Should be a JSON Schema Object like {"type": "string", "format": "date""}
-    let ptype_obj = json_value.get_object().ok_or_else(|| {
+    let Some(ptype_obj) = json_value.get_object() else {
+        return Err(not_a_schema_object(json_value));
+    };
+    let schema = schema_of_object(json_value, ptype_obj)?;
+    with_value_keywords(schema, ptype_obj)
+}
+
+/// The type of the schema object `ptype_obj`, without its own value keywords. Branch priority is
+/// `type`, then `anyOf`/`oneOf`, then `$ref`.
+#[inline(never)]
+fn schema_of_object(
+    json_value: &LocatedValue,
+    ptype_obj: &LinkedHashMap<LocatedString, LocatedValue>,
+) -> Result<Schema, DeserializationError> {
+    if let Some(type_json) = ptype_obj.get("type") {
+        match type_json.get_str() {
+            Some("array") => property_type_from_json_array_def(ptype_obj),
+            Some("object") => object_from_json_map(ptype_obj),
+            Some(name) => scalar_from_type_name(name, type_json, ptype_obj),
+            // The type is not a simple string, it should be an array
+            None => union_type_of_json_value(type_json, ptype_obj),
+        }
+    } else if let Some(union_json) = get_value_from_map(ptype_obj, &["anyOf", "oneOf"]) {
+        union_from_json_value(json_value, union_json)
+    } else if let Some(ref_json) = ptype_obj.get("$ref") {
+        ref_from_json_value(ref_json)
+    } else {
+        Ok(leaf(PropertyType::Unknown))
+    }
+}
+
+/// Wrap the checked half of `schema` in the value keywords of its schema object `map`, if it
+/// declares any. Called after the node's children are loaded, out of line, so the keyword parser's
+/// locals are never on the stack while the loader recurses.
+#[inline(never)]
+fn with_value_keywords(
+    schema: Schema,
+    map: &LinkedHashMap<LocatedString, LocatedValue>,
+) -> Result<Schema, DeserializationError> {
+    let (ptype, checked) = schema;
+    Ok((ptype, checked.constrained_by(map)?))
+}
+
+#[inline(never)]
+fn not_a_schema_object(json_value: &LocatedValue) -> DeserializationError {
+    DeserializationError::unexpected_type(
+        json_value,
+        "Expected Property Type Schema to be a JSON object.",
+        ContentType::Property,
+    )
+}
+
+/// A schema whose `type` is a string other than `array` and `object`.
+#[inline(never)]
+fn scalar_from_type_name(
+    name: &str,
+    type_json: &LocatedValue,
+    ptype_obj: &LinkedHashMap<LocatedString, LocatedValue>,
+) -> Result<Schema, DeserializationError> {
+    Ok(match name {
+        "boolean" => leaf(PropertyType::Bool),
+        "integer" => leaf(PropertyType::Integer),
+        "float" => leaf(PropertyType::Float),
+        "number" => leaf(PropertyType::Number),
+        "string" => {
+            if let Some(enum_json) = ptype_obj.get("enum") {
+                leaf(enum_from_json_value(enum_json)?)
+            } else if let Some(format_json) = ptype_obj.get("format") {
+                leaf(property_type_of_format(format_json)?)
+            } else {
+                leaf(PropertyType::String)
+            }
+        }
+        "null" => leaf(PropertyType::Null),
+        _ => return Err(DeserializationError::unexpected_value(
+            type_json,
+            "Expected one of: `boolean`, `integer`, `float`, `number`, `string`, `null`, `array`, `object`.",
+            ContentType::PropertyType
+        )),
+    })
+}
+
+/// The alternatives of an `anyOf` or `oneOf` schema, in declared order.
+#[inline(never)]
+fn union_from_json_value(
+    json_value: &LocatedValue,
+    union_json: &LocatedValue,
+) -> Result<Schema, DeserializationError> {
+    let Some(typ_arr) = union_json.get_array() else {
+        return Err(union_not_an_array(json_value));
+    };
+    let mut types = Vec::with_capacity(typ_arr.len());
+    let mut checked_types = Vec::with_capacity(typ_arr.len());
+    for alternative in typ_arr {
+        let (ptype, checked) = schema_from_json_value(alternative)?;
+        types.push(ptype);
+        checked_types.push(checked);
+    }
+    Ok((
+        PropertyType::Union { types },
+        built(CheckedType::Union {
+            types: checked_types,
+        }),
+    ))
+}
+
+#[inline(never)]
+fn union_not_an_array(json_value: &LocatedValue) -> DeserializationError {
+    DeserializationError::unexpected_type(
+        json_value,
+        "Expected `anyOf` or `oneOf` attribute to be an array of JSON Schemas.",
+        ContentType::PropertyType,
+    )
+}
+
+/// A `$ref` schema.
+#[inline(never)]
+fn ref_from_json_value(ref_json: &LocatedValue) -> Result<Schema, DeserializationError> {
+    let s = ref_json.get_str().ok_or_else(|| {
         DeserializationError::unexpected_type(
-            json_value,
-            "Expected Property Type Schema to be a JSON object.",
+            ref_json,
+            "Expected `$ref` attribute to be a string.",
+            ContentType::PropertyType,
+        )
+    })?;
+    let s = s.strip_prefix("#/$defs/").ok_or_else(|| {
+        DeserializationError::unexpected_value(
+            ref_json,
+            "Expected `$ref` attribute to begin with `#/$defs/`",
             ContentType::Property,
         )
     })?;
-    if let Some(type_json) = ptype_obj.get("type") {
-        match type_json.get_str() {
-            Some("boolean") => Ok(PropertyType::Bool),
-            Some("integer") => Ok(PropertyType::Integer),
-            Some("float") => Ok(PropertyType::Float),
-            Some("number") => Ok(PropertyType::Number),
-            Some("string") => {
-                if let Some(enum_json) = ptype_obj.get("enum") {
-                    enum_from_json_value(enum_json)
-                } else if let Some(format_json) = ptype_obj.get("format") {
-                    property_type_of_format(format_json)
-                } else {
-                    Ok(PropertyType::String)
-                }
-            }
-            Some("null") => Ok(PropertyType::Null),
-            Some("array") => property_type_from_json_array_def(ptype_obj),
-            Some("object") => {
-                let required = required_from_json_value(ptype_obj.get("required"), ContentType::ToolParameters)?;
-                let properties = properties_from_json_value(ptype_obj.get("properties"), &required, ContentType::ToolParameters)?;
-                let additional_properties = additional_properties_from_map(ptype_obj)?;
-                Ok(PropertyType::Object { properties, additional_properties })
-            }
-            Some(_) => Err(DeserializationError::unexpected_value(
-                type_json,
-                "Expected one of: `boolean`, `integer`, `float`, `number`, `string`, `null`, `array`, `object`.",
-                ContentType::PropertyType
-            )),
-            // The type is not a simple string, it should be an array
-            None => union_type_of_json_value(type_json, ptype_obj)
-        }
-    } else if let Some(union_json) = get_value_from_map(ptype_obj, &["anyOf", "oneOf"]) {
-        let typ_arr = union_json.get_array().ok_or_else(|| {
-            DeserializationError::unexpected_type(
-                json_value,
-                "Expected `anyOf` or `oneOf` attribute to be an array of JSON Schemas.",
-                ContentType::PropertyType,
-            )
-        })?;
-        let types = typ_arr
-            .iter()
-            .map(property_type_from_json_value)
-            .collect::<Result<_, _>>()?;
-        Ok(PropertyType::Union { types })
-    } else if let Some(ref_json) = ptype_obj.get("$ref") {
-        let s = ref_json.get_str().ok_or_else(|| {
-            DeserializationError::unexpected_type(
-                ref_json,
-                "Expected `$ref` attribute to be a string.",
-                ContentType::PropertyType,
-            )
-        })?;
-        let s = s.strip_prefix("#/$defs/").ok_or_else(|| {
-            DeserializationError::unexpected_value(
-                ref_json,
-                "Expected `$ref` attribute to begin with `#/$defs/`",
-                ContentType::Property,
-            )
-        })?;
-        Ok(PropertyType::Ref { name: s.into() })
-    } else {
-        Ok(PropertyType::Unknown)
-    }
+    Ok((
+        PropertyType::Ref { name: s.into() },
+        built(CheckedType::Ref { name: s.into() }),
+    ))
+}
+
+/// The `object` type described by a schema object map (its `required`, `properties` and
+/// `additionalProperties`). The map's own value keywords are not read here. Each property's
+/// checked tree is shared with the parent, not copied.
+#[inline(never)]
+fn object_from_json_map(
+    map: &LinkedHashMap<LocatedString, LocatedValue>,
+) -> Result<Schema, DeserializationError> {
+    let required = required_from_json_value(map.get("required"), ContentType::ToolParameters)?;
+    let properties = properties_from_json_value(
+        map.get("properties"),
+        &required,
+        ContentType::ToolParameters,
+    )?;
+    object_with_properties(map, properties)
+}
+
+/// The rest of [`object_from_json_map`] once its properties are loaded: `additionalProperties`,
+/// then both halves of the object.
+#[inline(never)]
+fn object_with_properties(
+    map: &LinkedHashMap<LocatedString, LocatedValue>,
+    properties: Vec<Property>,
+) -> Result<Schema, DeserializationError> {
+    let (additional_properties, additional) = additional_properties_from_map(map)?;
+    let checked_properties = properties
+        .iter()
+        .map(|prop| CheckedProperty {
+            name: prop.name.clone(),
+            required: prop.required,
+            ty: Arc::clone(&prop.checked),
+        })
+        .collect();
+    Ok((
+        PropertyType::Object {
+            properties,
+            additional_properties,
+        },
+        built(CheckedType::Object {
+            properties: checked_properties,
+            additional,
+        }),
+    ))
 }
 
 /// Parse `additionalProperties` from a JSON Schema object map.
 /// Returns `None` for booleans/null (or absent), and propagates errors for malformed schemas.
+#[expect(
+    clippy::type_complexity,
+    reason = "The public and the checked half of one optional schema."
+)]
+#[inline(never)]
 fn additional_properties_from_map(
     map: &LinkedHashMap<LocatedString, LocatedValue>,
-) -> Result<Option<Box<PropertyType>>, DeserializationError> {
+) -> Result<(Option<Box<PropertyType>>, Option<Box<CheckedType>>), DeserializationError> {
     match map.get("additionalProperties") {
-        Some(json) if json.is_bool() || json.is_null() => Ok(None),
-        Some(json) => Ok(Some(Box::new(property_type_from_json_value(json)?))),
-        None => Ok(None),
+        Some(json) if json.is_bool() || json.is_null() => Ok((None, None)),
+        Some(json) => {
+            let (ptype, checked) = schema_from_json_value(json)?;
+            Ok((Some(Box::new(ptype)), Some(Box::new(checked))))
+        }
+        None => Ok((None, None)),
     }
+}
+
+/// An array whose element schema is not checked: `Array { Unknown }` on both sides.
+fn unknown_array() -> Schema {
+    (
+        PropertyType::Array {
+            element_ty: Box::new(PropertyType::Unknown),
+        },
+        built(CheckedType::Array {
+            element: Box::new(built(CheckedType::Unknown)),
+            prefix: Vec::new(),
+        }),
+    )
 }
 
 /// Generate a [`PropertyType`] when the JSON value's is like `{"type": "array", "items": {...} }`.
 /// Depending on whether there is `prefixItems` and `"items": "false"`, this results in a
 /// [`PropertyType::Tuple`] or a [`PropertyType::Array`].
+///
+/// The checked half follows the branch taken, not the public result: a closed tuple checks each
+/// element against its own schema; a collapse (every prefix type equals the `items` type) checks
+/// element `i` against `prefixItems[i]` and later elements against `items`; any other `prefixItems`
+/// array checks no element schema. The map's own value keywords are not read here.
+#[inline(never)]
 fn property_type_from_json_array_def(
     ptype_obj: &LinkedHashMap<LocatedString, LocatedValue>,
-) -> Result<PropertyType, DeserializationError> {
+) -> Result<Schema, DeserializationError> {
     let prefix_items = ptype_obj.get("prefixItems").and_then(|v| v.get_array());
     let items_json = ptype_obj.get("items");
 
     if let Some(prefix) = prefix_items {
-        let prefix_types: Vec<PropertyType> = prefix
-            .iter()
-            .map(property_type_from_json_value)
-            .collect::<Result<_, _>>()?;
-
-        match items_json {
-            // items: false means closed tuple
-            Some(items) if items.get_bool() == Some(false) => Ok(PropertyType::Tuple {
-                types: prefix_types,
-            }),
-            // items is a schema — check if all prefixItems match it, collapse to array
-            Some(items) if items.is_object() => {
-                let items_type = property_type_from_json_value(items)?;
-                if prefix_types.iter().all(|t| *t == items_type) {
-                    Ok(PropertyType::Array {
-                        element_ty: Box::new(items_type),
-                    })
-                } else {
-                    Ok(PropertyType::Array {
-                        element_ty: Box::new(PropertyType::Unknown),
-                    })
-                }
-            }
-            // items absent or items: true — open-ended, not a tuple
-            _ => Ok(PropertyType::Array {
-                element_ty: Box::new(PropertyType::Unknown),
-            }),
-        }
+        array_from_prefix_items(prefix, items_json)
     } else {
         // No prefixItems — standard array handling
-        items_json.map(|items_json| {
-            if items_json.is_object() {
-                let items_type = property_type_from_json_value(items_json)?;
-                Ok(PropertyType::Array { element_ty: Box::new(items_type) })
-            } else if items_json.is_bool() || items_json.is_null() {
-                Ok(PropertyType::Array { element_ty: Box::new(PropertyType::Unknown) })
-            } else {
-                Err(DeserializationError::unexpected_type(
-                    items_json,
-                    "Expected `items` attribute to be a JSON Schema (object) describing the type of array items.",
-                    ContentType::PropertyType
-                ))
-            }
-        }).unwrap_or_else(|| Ok(PropertyType::Array { element_ty: Box::new(PropertyType::Unknown) }))
+        items_json.map_or_else(|| Ok(unknown_array()), array_from_items)
     }
 }
 
+/// An array schema with `prefixItems`: a closed tuple, a collapsed array, or an array whose
+/// element schemas are not checked.
+#[inline(never)]
+fn array_from_prefix_items(
+    prefix: &[LocatedValue],
+    items_json: Option<&LocatedValue>,
+) -> Result<Schema, DeserializationError> {
+    let mut prefix_types: Vec<PropertyType> = Vec::with_capacity(prefix.len());
+    let mut prefix_checked: Vec<CheckedType> = Vec::with_capacity(prefix.len());
+    for element in prefix {
+        let (ptype, checked) = schema_from_json_value(element)?;
+        prefix_types.push(ptype);
+        prefix_checked.push(checked);
+    }
+
+    match items_json {
+        // items: false means closed tuple
+        Some(items) if items.get_bool() == Some(false) => Ok((
+            PropertyType::Tuple {
+                types: prefix_types,
+            },
+            built(CheckedType::Tuple {
+                types: prefix_checked,
+            }),
+        )),
+        // items is a schema — check if all prefixItems match it, collapse to array
+        Some(items) if items.is_object() => {
+            let (items_type, items_checked) = schema_from_json_value(items)?;
+            if prefix_types.iter().all(|t| *t == items_type) {
+                Ok((
+                    PropertyType::Array {
+                        element_ty: Box::new(items_type),
+                    },
+                    built(CheckedType::Array {
+                        element: Box::new(items_checked),
+                        prefix: prefix_checked,
+                    }),
+                ))
+            } else {
+                Ok(unknown_array())
+            }
+        }
+        // items absent or items: true — open-ended, not a tuple
+        _ => Ok(unknown_array()),
+    }
+}
+
+/// An array schema with `items` and no `prefixItems`.
+#[inline(never)]
+fn array_from_items(items_json: &LocatedValue) -> Result<Schema, DeserializationError> {
+    if items_json.is_object() {
+        let (items_type, items_checked) = schema_from_json_value(items_json)?;
+        Ok((
+            PropertyType::Array {
+                element_ty: Box::new(items_type),
+            },
+            built(CheckedType::Array {
+                element: Box::new(items_checked),
+                prefix: Vec::new(),
+            }),
+        ))
+    } else if items_json.is_bool() || items_json.is_null() {
+        Ok(unknown_array())
+    } else {
+        Err(DeserializationError::unexpected_type(
+            items_json,
+            "Expected `items` attribute to be a JSON Schema (object) describing the type of array items.",
+            ContentType::PropertyType,
+        ))
+    }
+}
+
+#[inline(never)]
 fn enum_from_json_value(enum_json: &LocatedValue) -> Result<PropertyType, DeserializationError> {
     let enum_variants = enum_json.get_array().ok_or_else(|| {
         DeserializationError::unexpected_type(
@@ -446,6 +669,7 @@ fn enum_from_json_value(enum_json: &LocatedValue) -> Result<PropertyType, Deseri
     }
 }
 
+#[inline(never)]
 fn property_type_of_format(
     format_json: &LocatedValue,
 ) -> Result<PropertyType, DeserializationError> {
@@ -469,18 +693,32 @@ fn property_type_of_format(
 /// represents a type union.
 /// Return [`PropertyType::Unknown`] if the json value is a boolean or `null`.
 /// Otherwise, throws a `DeserializationError`.
+///
+/// The containing schema's own value keywords are not read here: the caller wraps the union in
+/// them once, so they are not also attached inside the `array` or `object` alternatives built from
+/// the same schema.
+#[inline(never)]
 fn union_type_of_json_value(
     type_json: &LocatedValue,
     top_typ: &LinkedHashMap<LocatedString, LocatedValue>,
-) -> Result<PropertyType, DeserializationError> {
+) -> Result<Schema, DeserializationError> {
     if let Some(types_json) = type_json.get_array() {
-        let types = types_json
-            .iter()
-            .map(|ty_json| tuple_type_element_of_json_value_array_element(ty_json, top_typ))
-            .collect::<Result<_, _>>()?;
-        Ok(PropertyType::Union { types })
+        let mut types = Vec::with_capacity(types_json.len());
+        let mut checked_types = Vec::with_capacity(types_json.len());
+        for ty_json in types_json {
+            let (ptype, checked) =
+                tuple_type_element_of_json_value_array_element(ty_json, top_typ)?;
+            types.push(ptype);
+            checked_types.push(checked);
+        }
+        Ok((
+            PropertyType::Union { types },
+            built(CheckedType::Union {
+                types: checked_types,
+            }),
+        ))
     } else if type_json.is_bool() || type_json.is_null() {
-        Ok(PropertyType::Unknown)
+        Ok(leaf(PropertyType::Unknown))
     } else {
         Err(DeserializationError::unexpected_type(
             type_json,
@@ -490,30 +728,27 @@ fn union_type_of_json_value(
     }
 }
 
+#[inline(never)]
 fn tuple_type_element_of_json_value_array_element(
     ty_json: &LocatedValue,
     top_typ: &LinkedHashMap<LocatedString, LocatedValue>,
-) -> Result<PropertyType, DeserializationError> {
+) -> Result<Schema, DeserializationError> {
     match ty_json.get_str() {
-        Some("boolean") => Ok(PropertyType::Bool),
-        Some("integer") => Ok(PropertyType::Integer),
-        Some("float") => Ok(PropertyType::Float),
-        Some("number") => Ok(PropertyType::Number),
-        Some("string") => Ok(PropertyType::String),
-        Some("null") => Ok(PropertyType::Null),
-        Some("object") => {
-            let required = required_from_json_value(top_typ.get("required"), ContentType::ToolParameters)?;
-            let properties = properties_from_json_value(top_typ.get("properties"), &required, ContentType::ToolParameters)?;
-            let additional_properties = additional_properties_from_map(top_typ)?;
-            Ok(PropertyType::Object { properties, additional_properties })
-        }
+        Some("boolean") => Ok(leaf(PropertyType::Bool)),
+        Some("integer") => Ok(leaf(PropertyType::Integer)),
+        Some("float") => Ok(leaf(PropertyType::Float)),
+        Some("number") => Ok(leaf(PropertyType::Number)),
+        Some("string") => Ok(leaf(PropertyType::String)),
+        Some("null") => Ok(leaf(PropertyType::Null)),
+        Some("object") => object_from_json_map(top_typ),
         Some("array") => property_type_from_json_array_def(top_typ),
         Some(_) => Err(DeserializationError::unexpected_value(
             ty_json,
             "Expected one of: `boolean`, `integer`, `float`, `number`, `string`, `null`, `array`, `object`.",
             ContentType::PropertyType
         )),
-        None => property_type_from_json_value(ty_json)
+        // A schema object in the list (SDK extension) carries its own value keywords.
+        None => schema_from_json_value(ty_json)
     }
 }
 

@@ -1,0 +1,74 @@
+# `$ref` cycles that consume no part of the value, their controls, and cycles that a value keyword
+# stops before they are reached. The SDK's tests read this file.
+# Each fixture is four lines: its name, `input` or `output`, the tool description, and the value
+# of the parameter `p`. Lines starting with `#` and blank lines are skipped.
+
+self_reference_in_union
+input
+{"name": "t", "$defs": {"T": {"anyOf": [{"$ref": "#/$defs/T"}, {"type": "integer"}]}}, "inputSchema": {"type": "object", "properties": {"p": {"$ref": "#/$defs/T"}}}}
+5
+
+ring_across_scopes
+input
+{"name": "t", "$defs": {"A": {"$ref": "#/$defs/B"}}, "inputSchema": {"type": "object", "$defs": {"B": {"$ref": "#/$defs/A"}}, "properties": {"p": {"$ref": "#/$defs/A"}}}}
+5
+
+self_reference_with_keyword
+input
+{"name": "t", "$defs": {"T": {"anyOf": [{"$ref": "#/$defs/T", "minimum": 0}, {"type": "string"}]}}, "inputSchema": {"type": "object", "properties": {"p": {"$ref": "#/$defs/T"}}}}
+"x"
+
+self_reference_in_union_output
+output
+{"name": "t", "$defs": {"T": {"anyOf": [{"$ref": "#/$defs/T"}, {"type": "integer"}]}}, "inputSchema": {"type": "object", "properties": {}}, "outputSchema": {"type": "object", "properties": {"p": {"$ref": "#/$defs/T"}}}}
+5
+
+ring_across_scopes_output
+output
+{"name": "t", "$defs": {"A": {"$ref": "#/$defs/B"}}, "inputSchema": {"type": "object", "properties": {}}, "outputSchema": {"type": "object", "$defs": {"B": {"$ref": "#/$defs/A"}}, "properties": {"p": {"$ref": "#/$defs/A"}}}}
+5
+
+self_reference_with_keyword_output
+output
+{"name": "t", "$defs": {"T": {"anyOf": [{"$ref": "#/$defs/T", "minimum": 0}, {"type": "string"}]}}, "inputSchema": {"type": "object", "properties": {}}, "outputSchema": {"type": "object", "properties": {"p": {"$ref": "#/$defs/T"}}}}
+"x"
+
+integer_first_accepts
+input
+{"name": "t", "$defs": {"T": {"anyOf": [{"type": "integer"}, {"$ref": "#/$defs/T"}]}}, "inputSchema": {"type": "object", "properties": {"p": {"$ref": "#/$defs/T"}}}}
+5
+
+integer_first_reaches_cycle
+input
+{"name": "t", "$defs": {"T": {"anyOf": [{"type": "integer"}, {"$ref": "#/$defs/T"}]}}, "inputSchema": {"type": "object", "properties": {"p": {"$ref": "#/$defs/T"}}}}
+"x"
+
+cycle_through_array
+input
+{"name": "t", "$defs": {"T": {"anyOf": [{"type": "array", "items": {"$ref": "#/$defs/T"}}, {"type": "integer"}]}}, "inputSchema": {"type": "object", "properties": {"p": {"$ref": "#/$defs/T"}}}}
+[[1]]
+
+failed_minimum_reaches_cycle
+input
+{"name": "t", "$defs": {"T": {"anyOf": [{"type": "integer", "minimum": 10}, {"$ref": "#/$defs/T"}]}}, "inputSchema": {"type": "object", "properties": {"p": {"$ref": "#/$defs/T"}}}}
+5
+
+unreached_cycle_in_union
+input
+{"name": "t", "$defs": {"C": {"anyOf": [{"$ref": "#/$defs/C"}, {"type": "integer"}]}}, "inputSchema": {"type": "object", "properties": {"p": {"anyOf": [{"type": "array", "prefixItems": [{"type": "integer", "minimum": 0}, {"$ref": "#/$defs/C"}], "items": false}, {}]}}}}
+[-1, 5]
+
+unreached_cycle_in_tuple
+input
+{"name": "t", "$defs": {"C": {"anyOf": [{"$ref": "#/$defs/C"}, {"type": "integer"}]}}, "inputSchema": {"type": "object", "properties": {"p": {"type": "array", "prefixItems": [{"type": "integer", "minimum": 0}, {"$ref": "#/$defs/C"}], "items": false}}}}
+[-1, 5]
+
+member_race_failing_first
+input
+{"name": "t", "$defs": {"C": {"anyOf": [{"$ref": "#/$defs/C"}, {"type": "integer"}]}}, "inputSchema": {"type": "object", "properties": {"p": {"anyOf": [{"type": "object", "additionalProperties": {"type": "array", "prefixItems": [{"type": "integer", "minimum": 0}, {"$ref": "#/$defs/C"}], "items": false}}, {}]}}}}
+{"a": [-1, 0], "b": [1, 0]}
+
+member_race_cycle_first
+input
+{"name": "t", "$defs": {"C": {"anyOf": [{"$ref": "#/$defs/C"}, {"type": "integer"}]}}, "inputSchema": {"type": "object", "properties": {"p": {"anyOf": [{"type": "object", "additionalProperties": {"type": "array", "prefixItems": [{"type": "integer", "minimum": 0}, {"$ref": "#/$defs/C"}], "items": false}}, {}]}}}}
+{"a": [1, 0], "b": [-1, 0]}
