@@ -23,6 +23,7 @@
 //! same definition. Phase 2 builds the [`TypedValue`]s along the accepted path only. A failure is
 //! turned into the public [`ValidationError`] at the end.
 
+use crate::data::scratch::{Buffers, Ordinary};
 use crate::data::{DeclaredObjectShape, Input, Output, TypedInput, TypedOutput, TypedValue, Value};
 use crate::description::{self, Property, PropertyType, ToolDescription};
 use crate::err::ValidationError;
@@ -83,6 +84,7 @@ pub(crate) fn validate_input(
     tool: &ToolDescription,
     input: &Input,
     type_defs: HashMap<SmolStr, description::PropertyTypeDef>,
+    buffers: impl Buffers,
 ) -> Result<TypedInput, ValidationError> {
     if tool.name() != input.name() {
         return Err(ValidationError::mismatched_names(
@@ -96,6 +98,7 @@ pub(crate) fn validate_input(
         &input.args,
         &tool.type_defs.type_defs,
         type_defs,
+        buffers,
     )?;
     Ok(TypedInput {
         name: input.name.clone(),
@@ -107,12 +110,14 @@ pub(crate) fn validate_output(
     tool: &ToolDescription,
     output: &Output,
     type_defs: HashMap<SmolStr, description::PropertyTypeDef>,
+    buffers: impl Buffers,
 ) -> Result<TypedOutput, ValidationError> {
     let results = validate_parameters(
         &tool.outputs,
         &output.results,
         &tool.type_defs.type_defs,
         type_defs,
+        buffers,
     )?;
     Ok(TypedOutput { results })
 }
@@ -146,10 +151,11 @@ fn validate_parameters(
     vals: &HashMap<SmolStr, LocatedValue>,
     tool_defs: &TypeDefs,
     mut caller_defs: TypeDefs,
+    mut buffers: impl Buffers,
 ) -> Result<HashMap<SmolStr, TypedValue>, ValidationError> {
     let type_defs = definitions_for_call(&mut caller_defs, tool_defs, &types.type_defs.type_defs);
 
-    if let Some(result) = borrowed::try_array(types, vals, type_defs) {
+    if let Some(result) = borrowed::try_array(types, vals, type_defs, &mut buffers) {
         return result;
     }
 
@@ -158,6 +164,8 @@ fn validate_parameters(
     // values and borrows them, so the compiler checks that each address names one live node for
     // as long as the walk exists. Arguments are kept in ascending name order, so the same input
     // always gives the same result.
+    #[cfg(scratch_diagnostics)]
+    crate::data::scratch_diagnostics::emit(5, 1, 0, 0);
     let mut args: Vec<(&str, Value)> = vals
         .iter()
         .map(|(name, val)| {
@@ -166,12 +174,14 @@ fn validate_parameters(
             (name.as_str(), Value::from(val))
         })
         .collect();
+    #[cfg(scratch_diagnostics)]
+    crate::data::scratch_diagnostics::emit(5, 2, 0, 0);
     args.sort_unstable_by(|left, right| left.0.cmp(right.0));
     let args = args;
 
     // The walk's maps are built on the heap, out of line, so this frame, which stays below the
     // whole recursive walk, holds only a pointer to them.
-    let mut walk = Walk::boxed(type_defs);
+    let mut walk = Walk::boxed(type_defs, buffers);
     walk.parameters(types, &args).map_err(Failure::into_error)
 }
 
@@ -284,7 +294,8 @@ struct FastPaths {
 /// The state of one validation call. `'s` borrows the schema (parameters and the merged type
 /// definitions), `'v` the argument values. Both outlive the walk, and neither changes while it
 /// exists, so the addresses its maps hold stay valid and distinct.
-struct Walk<'s, 'v> {
+struct Walk<'s, 'v, B = Ordinary> {
+    buffers: B,
     #[cfg(test)]
     fast: FastPaths,
     #[cfg(test)]
@@ -313,21 +324,22 @@ struct Walk<'s, 'v> {
     kinds: HashMap<*const PropertyType, Option<Kinds>, AddrBuild>,
 }
 
-impl<'s, 'v> Walk<'s, 'v> {
+impl<'s, 'v, B: Buffers> Walk<'s, 'v, B> {
     /// [`Walk::new`] on the heap. Kept out of line, so the walk is not built in the caller's frame
     /// first.
     #[inline(never)]
-    fn boxed(type_defs: &'s TypeDefs) -> Box<Self> {
-        Box::new(Self::new(type_defs))
+    fn boxed(type_defs: &'s TypeDefs, buffers: B) -> Box<Self> {
+        Box::new(Self::new(type_defs, buffers))
     }
 
-    fn new(type_defs: &'s TypeDefs) -> Self {
+    fn new(type_defs: &'s TypeDefs, buffers: B) -> Self {
         Self {
             #[cfg(test)]
             fast: FastPaths::default(),
             #[cfg(test)]
             choice_oracle: HashMap::new(),
             type_defs,
+            buffers,
             last_def: None,
             memo: HashMap::default(),
             choices: HashMap::default(),
@@ -459,7 +471,6 @@ impl<'s, 'v> Walk<'s, 'v> {
         #[cfg(test)]
         visits::start_phase(2);
         let mut props = HashMap::new();
-        #[cfg(test)]
         let mut first = true;
         for (property, val) in present {
             #[cfg(test)]
@@ -467,12 +478,16 @@ impl<'s, 'v> Walk<'s, 'v> {
                 table_order::before_build(props.capacity());
             }
             let ty_val = self.build(property.property_type(), val)?;
-            #[cfg(test)]
             if first {
+                self.buffers.prepare_root(&mut props, args.len());
                 first = false;
+                #[cfg(test)]
                 table_order::before_insert(props.capacity());
             }
             props.insert(property.name.clone(), ty_val);
+        }
+        if first {
+            self.buffers.prepare_root(&mut props, 0);
         }
         Ok(props)
     }
@@ -700,7 +715,7 @@ impl<'s, 'v> Walk<'s, 'v> {
                 additional_properties,
             } => self.build_object(properties, additional_properties.as_deref(), val),
             PropertyType::Ref { name } => self.build_ref(name, val),
-            _ => scalar_value(node, val).ok_or(Failure::Type),
+            _ => build_scalar_value(node, val),
         }
     }
 
@@ -713,7 +728,7 @@ impl<'s, 'v> Walk<'s, 'v> {
         let Value::Array(items) = val else {
             return Err(Failure::Type);
         };
-        let mut typed = Vec::with_capacity(items.len());
+        let mut typed = self.buffers.vector(items.len());
         for item in items {
             typed.push(self.build(element, item)?);
         }
@@ -729,7 +744,7 @@ impl<'s, 'v> Walk<'s, 'v> {
         let Value::Array(items) = val else {
             return Err(Failure::Type);
         };
-        let mut typed = Vec::with_capacity(items.len());
+        let mut typed = self.buffers.vector(items.len());
         for (item, ty) in items.iter().zip(types) {
             typed.push(self.build(ty, item)?);
         }
@@ -790,9 +805,10 @@ impl<'s, 'v> Walk<'s, 'v> {
     ) -> Result<TypedValue, Failure<'v>> {
         let index = self.chosen(node, types, val).ok_or(Failure::Union)?;
         let ty = types.get(index).ok_or(Failure::Union)?;
+        let value = self.build(ty, val)?;
         Ok(TypedValue::Union {
             index,
-            value: Box::new(self.build(ty, val)?),
+            value: self.buffers.boxed(value),
         })
     }
 
@@ -811,17 +827,27 @@ impl<'s, 'v> Walk<'s, 'v> {
             {
                 self.fast.builds_singleton += 1;
             }
-            let value = self.build(&property.prop_type, member)?;
-            return Ok(TypedValue::Object {
-                properties: HashMap::from([(property.name.clone(), value)]),
-                additional_properties: HashMap::new(),
-                declared_shape: DeclaredObjectShape {
-                    property_names: vec![property.name.clone()],
-                    has_additional_properties: additional.is_some(),
-                },
-            });
+            return self.build_singleton(property, member, additional.is_some());
         }
         self.build_object_general(properties, additional, members)
+    }
+
+    #[inline(never)]
+    fn build_singleton(
+        &mut self,
+        property: &'s Property,
+        member: &'v Value,
+        has_additional_properties: bool,
+    ) -> Result<TypedValue, Failure<'v>> {
+        let value = self.build(&property.prop_type, member)?;
+        Ok(TypedValue::Object {
+            properties: self.buffers.singleton(property.name.clone(), value),
+            additional_properties: self.buffers.map(0),
+            declared_shape: DeclaredObjectShape {
+                property_names: vec![property.name.clone()],
+                has_additional_properties,
+            },
+        })
     }
 
     #[inline(never)]
@@ -833,18 +859,16 @@ impl<'s, 'v> Walk<'s, 'v> {
     ) -> Result<TypedValue, Failure<'v>> {
         let declared = self.declared(properties);
         // Each map starts with room for every entry it can get, so it never grows.
-        let mut props = HashMap::with_capacity(members.len().min(properties.len()));
+        let mut props = self.buffers.map(members.len().min(properties.len()));
         for (property, &first) in properties.iter().zip(declared.first.iter()) {
-            if !first {
-                continue;
-            }
-            if let Some(member) = members.get(&property.name) {
-                let ty_val = self.build(&property.prop_type, member)?;
-                props.insert(property.name.clone(), ty_val);
+            if first {
+                if let Some(member) = members.get(&property.name) {
+                    let value = self.build(&property.prop_type, member)?;
+                    props.insert(property.name.clone(), value);
+                }
             }
         }
-        let mut additional_props =
-            HashMap::with_capacity(members.len().saturating_sub(props.len()));
+        let mut additional_props = self.buffers.map(members.len().saturating_sub(props.len()));
         if props.len() < members.len() {
             for (name, member) in members {
                 if declared.names.contains(name.as_str()) {
@@ -867,13 +891,33 @@ impl<'s, 'v> Walk<'s, 'v> {
 
     #[inline(never)]
     fn build_ref(&mut self, name: &'s SmolStr, val: &'v Value) -> Result<TypedValue, Failure<'v>> {
-        let def = self
-            .resolve(name)
-            .ok_or_else(|| Failure::TypeName(name.clone()))?;
-        Ok(TypedValue::Ref {
+        let def = self.resolve_for_build(name)?;
+        let value = self.build(def.property_type(), val)?;
+        Ok(self.wrap_ref(name, value))
+    }
+
+    // Formatting a successful wrapper needs no recursive state. Keeping it out of the
+    // recursive frame leaves room for the checked-tree dispatcher's additional variants.
+    #[inline(never)]
+    fn wrap_ref(&mut self, name: &SmolStr, value: TypedValue) -> TypedValue {
+        TypedValue::Ref {
             name: name.clone(),
-            val: Box::new(self.build(def.property_type(), val)?),
-        })
+            val: if B::REUSES {
+                self.buffers.boxed(value)
+            } else {
+                Box::new(value)
+            },
+        }
+    }
+
+    // Returning the resolution error here keeps the recursive build frame small.
+    #[inline(never)]
+    fn resolve_for_build(
+        &mut self,
+        name: &'s SmolStr,
+    ) -> Result<&'s description::PropertyTypeDef, Failure<'v>> {
+        self.resolve(name)
+            .ok_or_else(|| Failure::TypeName(name.clone()))
     }
 }
 
@@ -1183,11 +1227,23 @@ fn accepts_scalar<'v>(ty: &PropertyType, val: &'v Value) -> Result<(), Failure<'
     }
 }
 
+#[inline(never)]
+fn build_scalar_value<'v>(ty: &PropertyType, val: &'v Value) -> Result<TypedValue, Failure<'v>> {
+    scalar_value(ty, val).ok_or(Failure::Type)
+}
+
 /// Phase 2 for the cases with no child schema: the typed value of a scalar phase 1 accepted, or
 /// `None` where it would have refused the type.
 fn scalar_value(ty: &PropertyType, val: &Value) -> Option<TypedValue> {
     Some(match (ty, val) {
-        (PropertyType::Unknown, val) => TypedValue::Unknown(val.clone()),
+        (PropertyType::Unknown, val) => {
+            #[cfg(scratch_diagnostics)]
+            crate::data::scratch_diagnostics::emit(6, 1, 0, 0);
+            let value = TypedValue::Unknown(val.clone());
+            #[cfg(scratch_diagnostics)]
+            crate::data::scratch_diagnostics::emit(6, 2, 0, 0);
+            value
+        }
         (PropertyType::Bool, Value::Bool(b)) => TypedValue::Bool(*b),
         (PropertyType::Integer, Value::Number(num)) => TypedValue::Integer(num.to_i64()?),
         (PropertyType::Float, Value::Number(num)) => TypedValue::Float(num.to_f64()?),

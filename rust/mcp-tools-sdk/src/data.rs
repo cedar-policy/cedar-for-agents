@@ -16,6 +16,11 @@
 
 //! The `data` modules defines data representations for the values in MCP tool inputs.
 
+pub(crate) mod scratch;
+#[cfg(scratch_diagnostics)]
+pub use scratch::scratch_diagnostics;
+pub use scratch::ValidationScratch;
+
 use smol_str::{SmolStr, ToSmolStr};
 use std::collections::HashMap;
 use std::path::Path;
