@@ -25,7 +25,7 @@ use cedar_policy_core::FromNormalizedStr;
 use std::fmt::Write;
 use std::sync::LazyLock;
 
-/// Encodes an arbitrary strings into a valid Cedar identifier. Encoding (and decoding)
+/// Encodes an arbitrary string into a valid Cedar identifier. Encoding (and decoding)
 /// is injective.
 /// Encodings returns:
 /// - the input string when that string is already a normal unreserved Cedar identifier that
