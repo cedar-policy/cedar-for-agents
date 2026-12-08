@@ -457,7 +457,7 @@ fn remembered(tool: &str, arg: &str) -> Remembered {
         .collect();
     args.sort_unstable_by(|left, right| left.0.cmp(right.0));
     let _ = visits::take();
-    let mut walk = super::Walk::new(&defs);
+    let mut walk = super::Walk::new(&defs, crate::data::scratch::Ordinary);
     let result = walk
         .parameters(&tool.inputs, &args)
         .map_err(super::Failure::into_error)
@@ -1313,7 +1313,7 @@ fn repeated_ref_resolves_its_name_once() {
         Value::Bool(false),
         Value::Bool(true),
     ]);
-    let mut walk = super::Walk::new(&defs);
+    let mut walk = super::Walk::new(&defs, crate::data::scratch::Ordinary);
     walk.accepts(&schema, &input).unwrap();
     assert_eq!(
         (
@@ -1343,7 +1343,7 @@ fn ref_cache_obeys_site_and_call_scope() {
     let defs = caller_defs(r#"{"X":{"type":"boolean"},"Y":{"type":"string"}}"#);
     let boolean = Value::Bool(true);
     let string = Value::String("v".into());
-    let mut walk = super::Walk::new(&defs);
+    let mut walk = super::Walk::new(&defs, crate::data::scratch::Ordinary);
     for (site, value, expected) in [
         (0, &boolean, "X:Bool(true)"),
         (1, &boolean, "X:Bool(true)"),
@@ -1359,7 +1359,7 @@ fn ref_cache_obeys_site_and_call_scope() {
     );
     assert_eq!(walk.fast.definition_reads, 5);
     let new_defs = caller_defs(r#"{"X":{"type":"string"}}"#);
-    let mut next = super::Walk::new(&new_defs);
+    let mut next = super::Walk::new(&new_defs, crate::data::scratch::Ordinary);
     next.accepts(&sites[0], &string).unwrap();
     assert_eq!(
         shape(&next.build(&sites[0], &string).unwrap()),
@@ -1403,7 +1403,7 @@ fn one_declared_member_builds_the_same_object() {
                         .map(|b| Value::Map(HashMap::from([("a".into(), Value::Bool(b))])))
                         .into(),
                 );
-                let mut walk = super::Walk::new(&defs);
+                let mut walk = super::Walk::new(&defs, crate::data::scratch::Ordinary);
                 walk.accepts(&schema, &input).unwrap();
                 let TypedValue::Array(items) = walk.build(&schema, &input).unwrap() else {
                     panic!("expected array")
@@ -1449,7 +1449,7 @@ fn one_declared_member_builds_the_same_object() {
     let defs = HashMap::new();
     let schema = CheckedType::plain(&singleton_object(true, false));
     let input = Value::Map(HashMap::from([("a".into(), Value::Null)]));
-    let mut walk = super::Walk::new(&defs);
+    let mut walk = super::Walk::new(&defs, crate::data::scratch::Ordinary);
     assert!(matches!(
         walk.accepts(&schema, &input),
         Err(super::Failure::Type)
@@ -1476,7 +1476,7 @@ fn one_declared_member_builds_the_same_object() {
         member(r#"{"a": 6}"#),
         member(r#"{"a": 7}"#),
     );
-    let mut walk = super::Walk::new(&defs);
+    let mut walk = super::Walk::new(&defs, crate::data::scratch::Ordinary);
     assert!(matches!(
         walk.accepts(schema, &low),
         Err(super::Failure::Constraint {
@@ -1523,7 +1523,7 @@ fn object_misses_use_declared_order() {
     let extra = Value::Map(HashMap::from([("x".into(), Value::String("v".into()))]));
     let a = Value::Map(HashMap::from([("a".into(), Value::Bool(true))]));
     let none = Value::Map(HashMap::new());
-    let mut walk = super::Walk::new(&defs);
+    let mut walk = super::Walk::new(&defs, crate::data::scratch::Ordinary);
     assert!(
         matches!(walk.accepts(&required,&extra),Err(super::Failure::MissingRequired(n)) if n=="a")
     );
@@ -1569,7 +1569,7 @@ fn object_misses_use_declared_order() {
                 .map(|k| (SmolStr::new(*k), Value::Bool(true)))
                 .collect();
             let input = Value::Map(members);
-            let mut fresh = super::Walk::new(&defs);
+            let mut fresh = super::Walk::new(&defs, crate::data::scratch::Ordinary);
             let first_extra = if keys.len() == 2 { "z" } else { "b" };
             assert!(
                 matches!(fresh.accepts(&required,&input),Err(super::Failure::Unexpected(n)) if n==first_extra)
@@ -1594,7 +1594,7 @@ fn large_capacity_singleton_uses_general_path() {
     members.insert("a".into(), Value::Bool(true));
     assert!(members.capacity() > 8);
     let input = Value::Map(members);
-    let mut walk = super::Walk::new(&defs);
+    let mut walk = super::Walk::new(&defs, crate::data::scratch::Ordinary);
     walk.accepts(&schema, &input).unwrap();
     let TypedValue::Object {
         properties,
@@ -1637,7 +1637,7 @@ fn ref_cache_fits_the_walk_allocation_budget() {
     use std::mem::{size_of, size_of_val};
 
     let defs = HashMap::new();
-    let walk = super::Walk::new(&defs);
+    let walk = super::Walk::new(&defs, crate::data::scratch::Ordinary);
     assert_eq!(size_of_val(&walk.last_def), size_of::<usize>());
 
     // The test build adds these three word-aligned fields. On this target they occupy whole
@@ -1671,7 +1671,7 @@ fn ref_cache_allocates_only_after_success() {
         name: "Missing".into(),
     };
     let known = CheckedType::Ref { name: "X".into() };
-    let mut walk = super::Walk::new(&defs);
+    let mut walk = super::Walk::new(&defs, crate::data::scratch::Ordinary);
     assert!(walk.last_def.is_none());
     assert_eq!(walk.entry_allocations, 0);
     assert!(walk.accepts(&schema, &array).is_ok());
@@ -1701,7 +1701,7 @@ fn ref_cache_reuses_storage_and_scope() {
     let boolean = Value::Bool(true);
     let string = Value::String("v".into());
     let defs = caller_defs(r#"{"X":{"type":"boolean"},"Y":{"type":"string"}}"#);
-    let mut walk = super::Walk::new(&defs);
+    let mut walk = super::Walk::new(&defs, crate::data::scratch::Ordinary);
     assert!(walk.last_def.is_none());
     for (index, value, expected, reads, hits) in [
         (0, &boolean, "X:Bool(true)", 1, 1),
@@ -1737,7 +1737,7 @@ fn ref_cache_reuses_storage_and_scope() {
         (1, 5, 7)
     );
     let changed = caller_defs(r#"{"X":{"type":"string"}}"#);
-    let mut next = super::Walk::new(&changed);
+    let mut next = super::Walk::new(&changed, crate::data::scratch::Ordinary);
     assert!(next.last_def.is_none());
     assert_eq!(next.entry_allocations, 0);
     assert!(next.accepts(&sites[0], &string).is_ok());

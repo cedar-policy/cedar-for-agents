@@ -1,0 +1,687 @@
+/*
+ * Copyright Cedar Contributors
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *      https://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+use super::{TypedInput, TypedOutput, TypedValue};
+use smol_str::SmolStr;
+use std::cmp::Reverse;
+use std::collections::HashMap;
+use std::{fmt, mem, ptr};
+
+type Map = HashMap<SmolStr, TypedValue>;
+
+// Only the separately built diagnostic executable installs this callback. Numbers identify
+// pool (1 vector, 2 map, 3 box), action (0 zero, 1 hit, 2 miss, 3 harvest), and the
+// stored representative address and capacity.
+#[cfg(scratch_diagnostics)]
+#[doc(hidden)]
+pub mod scratch_diagnostics {
+    use std::cell::Cell;
+    type Observer = fn(u8, u8, usize, usize);
+    thread_local! { static EVENTS: Cell<Option<Observer>> = const { Cell::new(None) }; }
+    pub fn set_observer(observer: Option<Observer>) {
+        EVENTS.set(observer);
+    }
+    pub(crate) fn emit(kind: u8, action: u8, key: usize, capacity: usize) {
+        if let Some(observer) = EVENTS.get() {
+            observer(kind, action, key, capacity);
+        }
+    }
+}
+
+/// Reusable storage for the owned results returned by a server's `validate_input_with`
+/// and `validate_output_with` methods. Give one scratch to each worker.
+///
+/// A call can keep its result for as long as it wants. Returning a result to this scratch
+/// makes its empty containers available to the next validation. Each recycle replaces the
+/// inventory with the most recently returned tree's containers and removes capacity buckets
+/// absent from that tree. The traversal stack and outer bucket index retain their capacity
+/// across calls. Dropping the scratch releases all of its storage.
+#[derive(Default)]
+pub struct ValidationScratch {
+    vectors: Buckets<Vec<TypedValue>>,
+    maps: Buckets<Map>,
+    // These boxes are the actual heap allocations returned by the API.
+    #[expect(clippy::vec_box, reason = "Each entry owns a reusable returned box.")]
+    boxes: Vec<Box<TypedValue>>,
+    pending: Vec<TypedValue>,
+}
+
+impl fmt::Debug for ValidationScratch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ValidationScratch")
+            .field("vectors", &self.vectors.len())
+            .field("maps", &self.maps.len())
+            .field("boxes", &self.boxes.len())
+            .finish()
+    }
+}
+
+struct Bucket<T> {
+    capacity: usize,
+    keyed: Vec<(usize, T)>,
+    // The first possible nonempty bucket at or above this one, or the end sentinel.
+    next: usize,
+}
+
+struct Buckets<T>(Vec<Bucket<T>>);
+
+impl<T> Default for Buckets<T> {
+    fn default() -> Self {
+        Self(Vec::new())
+    }
+}
+
+impl<T> Buckets<T> {
+    fn len(&self) -> usize {
+        self.0.iter().map(|b| b.keyed.len()).sum()
+    }
+
+    fn clear(&mut self) {
+        for bucket in &mut self.0 {
+            bucket.keyed.clear();
+        }
+    }
+
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "The index is found or inserted in this vector."
+    )]
+    fn put(&mut self, capacity: usize, address: usize, value: T) {
+        if capacity == 0 {
+            return;
+        }
+        let index = self
+            .0
+            .binary_search_by_key(&capacity, |b| b.capacity)
+            .unwrap_or_else(|i| {
+                self.0.insert(
+                    i,
+                    Bucket {
+                        capacity,
+                        keyed: Vec::new(),
+                        next: i,
+                    },
+                );
+                i
+            });
+        self.0[index].keyed.push((address, value));
+    }
+
+    fn finish(&mut self) {
+        self.0.retain(|bucket| !bucket.keyed.is_empty());
+        for (i, bucket) in self.0.iter_mut().enumerate() {
+            // Sorting unique addresses in reverse lets pop() return the lowest address.
+            bucket
+                .keyed
+                .sort_unstable_by_key(|(address, _)| Reverse(*address));
+            bucket.next = i;
+        }
+    }
+
+    // Removing a capacity from the available set links it to its successor. Path halving
+    // skips depleted buckets until the next harvest rebuilds the links.
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "Successors are bucket indices or the end sentinel."
+    )]
+    fn available(&mut self, mut i: usize) -> usize {
+        while i < self.0.len() && i != self.0[i].next {
+            let next = self.0[i].next;
+            let successor = self.0.get(next).map_or(next, |bucket| bucket.next);
+            self.0[i].next = successor;
+            i = successor;
+        }
+        i
+    }
+
+    fn take(&mut self, requested: usize) -> Option<(usize, T)> {
+        let start = self.0.partition_point(|bucket| bucket.capacity < requested);
+        let index = self.available(start);
+        let bucket = self.0.get_mut(index)?;
+        let value = bucket.keyed.pop();
+        if bucket.keyed.is_empty() {
+            bucket.next = index + 1;
+        }
+        value
+    }
+}
+
+impl ValidationScratch {
+    /// Return an owned input result's container storage to this worker.
+    pub fn recycle(&mut self, input: TypedInput) {
+        self.harvest(input.args);
+    }
+
+    /// Return an owned output result's container storage to this worker.
+    pub fn recycle_output(&mut self, output: TypedOutput) {
+        self.harvest(output.results);
+    }
+
+    fn drain_map(&mut self, mut map: Map) {
+        let key = if let Some(first) = map.keys().next() {
+            let key = ptr::from_ref(first).addr();
+            self.pending.extend(map.drain().map(|(_, child)| child));
+            key
+        } else if map.capacity() > 0 {
+            // The allocated table has room for this inline key. Capture a slot address
+            // before clearing it so empty and populated maps participate in the same order.
+            let entry = map.entry(SmolStr::default()).insert_entry(TypedValue::Null);
+            let key = ptr::from_ref(entry.key()).addr();
+            map.clear();
+            key
+        } else {
+            return;
+        };
+        #[cfg(scratch_diagnostics)]
+        scratch_diagnostics::emit(2, 3, key, map.capacity());
+        self.maps.put(map.capacity(), key, map);
+    }
+
+    fn harvest(&mut self, root: Map) {
+        self.vectors.clear();
+        self.maps.clear();
+        self.boxes.clear();
+        self.drain_map(root);
+        let mut leaves = 0;
+        while let Some(value) = self.pending.pop() {
+            let siblings = self.pending.len();
+            match value {
+                TypedValue::Array(mut items) | TypedValue::Tuple(mut items) => {
+                    let address = items.as_ptr().addr();
+                    #[cfg(scratch_diagnostics)]
+                    scratch_diagnostics::emit(1, 3, address, items.capacity());
+                    self.pending.append(&mut items);
+                    self.vectors.put(items.capacity(), address, items);
+                }
+                TypedValue::Object {
+                    properties,
+                    additional_properties,
+                    ..
+                } => {
+                    self.drain_map(properties);
+                    self.drain_map(additional_properties);
+                }
+                TypedValue::Union {
+                    value: mut child, ..
+                }
+                | TypedValue::Ref { val: mut child, .. } => {
+                    #[cfg(scratch_diagnostics)]
+                    scratch_diagnostics::emit(3, 3, ptr::from_ref(&*child).addr(), 1);
+                    self.pending
+                        .push(mem::replace(&mut *child, TypedValue::Null));
+                    self.boxes.push(child);
+                }
+                // Scalars and the owned raw value in Unknown release their contents normally.
+                _ => {}
+            }
+            if self.pending.len() == siblings {
+                leaves += 1;
+            }
+        }
+        // Any traversal order fits one pending slot per leaf. The map's randomized
+        // iteration order can otherwise increase the high-water mark on a later recycle.
+        self.pending.reserve(leaves);
+        self.vectors.finish();
+        self.maps.finish();
+        self.boxes
+            .sort_unstable_by_key(|b| Reverse(ptr::from_ref(&**b).addr()));
+        #[cfg(scratch_diagnostics)]
+        {
+            // 4: retained workspace, by component. The bucket index retains its high-water capacity.
+            let indices = self.vectors.0.capacity() * size_of::<Bucket<Vec<TypedValue>>>()
+                + self.maps.0.capacity() * size_of::<Bucket<Map>>();
+            let vectors: usize = self
+                .vectors
+                .0
+                .iter()
+                .map(|b| b.keyed.capacity() * size_of::<(usize, Vec<TypedValue>)>())
+                .sum();
+            let maps: usize = self
+                .maps
+                .0
+                .iter()
+                .map(|b| b.keyed.capacity() * size_of::<(usize, Map)>())
+                .sum();
+            for (component, bytes) in [
+                indices,
+                vectors,
+                maps,
+                self.boxes.capacity() * size_of::<Box<TypedValue>>(),
+                self.pending.capacity() * size_of::<TypedValue>(),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                scratch_diagnostics::emit(4, 3, component, bytes);
+            }
+        }
+    }
+}
+
+/// Sources are monomorphized: ordinary validation retains its existing constructors
+/// and leaves no scratch pointer in the per-call walk.
+pub(crate) trait Buffers {
+    const REUSES: bool;
+    fn vector(&mut self, capacity: usize) -> Vec<TypedValue>;
+    fn map(&mut self, capacity: usize) -> Map;
+    fn boxed(&mut self, child: TypedValue) -> Box<TypedValue>;
+    fn singleton(&mut self, key: SmolStr, value: TypedValue) -> Map;
+    fn prepare_root(&mut self, map: &mut Map, distinct: usize);
+}
+
+pub(crate) struct Ordinary;
+
+impl Buffers for Ordinary {
+    const REUSES: bool = false;
+    fn vector(&mut self, capacity: usize) -> Vec<TypedValue> {
+        Vec::with_capacity(capacity)
+    }
+    fn map(&mut self, capacity: usize) -> Map {
+        Map::with_capacity(capacity)
+    }
+    fn boxed(&mut self, child: TypedValue) -> Box<TypedValue> {
+        Box::new(child)
+    }
+    fn singleton(&mut self, key: SmolStr, value: TypedValue) -> Map {
+        Map::from([(key, value)])
+    }
+    fn prepare_root(&mut self, _map: &mut Map, _distinct: usize) {}
+}
+
+impl Buffers for &mut ValidationScratch {
+    const REUSES: bool = true;
+    #[inline(never)]
+    fn vector(&mut self, capacity: usize) -> Vec<TypedValue> {
+        if capacity == 0 {
+            #[cfg(scratch_diagnostics)]
+            scratch_diagnostics::emit(1, 0, 0, 0);
+            return Vec::new();
+        }
+        if let Some((_address, items)) = self.vectors.take(capacity) {
+            #[cfg(scratch_diagnostics)]
+            scratch_diagnostics::emit(1, 1, items.as_ptr().addr(), items.capacity());
+            items
+        } else {
+            let items = Vec::<TypedValue>::with_capacity(capacity);
+            #[cfg(scratch_diagnostics)]
+            scratch_diagnostics::emit(1, 2, items.as_ptr().addr(), items.capacity());
+            items
+        }
+    }
+    #[inline(never)]
+    fn map(&mut self, capacity: usize) -> Map {
+        if capacity == 0 {
+            #[cfg(scratch_diagnostics)]
+            scratch_diagnostics::emit(2, 0, 0, 0);
+            return Map::new();
+        }
+        if let Some((_address, map)) = self.maps.take(capacity) {
+            #[cfg(scratch_diagnostics)]
+            scratch_diagnostics::emit(2, 1, _address, map.capacity());
+            map
+        } else {
+            let map = Map::with_capacity(capacity);
+            #[cfg(scratch_diagnostics)]
+            scratch_diagnostics::emit(2, 2, 0, map.capacity());
+            map
+        }
+    }
+    #[inline(never)]
+    fn boxed(&mut self, child: TypedValue) -> Box<TypedValue> {
+        if let Some(mut slot) = self.boxes.pop() {
+            #[cfg(scratch_diagnostics)]
+            scratch_diagnostics::emit(3, 1, ptr::from_ref(&*slot).addr(), 1);
+            *slot = child;
+            slot
+        } else {
+            let slot = Box::new(child);
+            #[cfg(scratch_diagnostics)]
+            scratch_diagnostics::emit(3, 2, ptr::from_ref(&*slot).addr(), 1);
+            slot
+        }
+    }
+    #[inline(never)]
+    fn singleton(&mut self, key: SmolStr, value: TypedValue) -> Map {
+        let mut map = self.map(1);
+        map.insert(key, value);
+        map
+    }
+    fn prepare_root(&mut self, map: &mut Map, distinct: usize) {
+        *map = self.map(distinct);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::data::{Input, Output};
+    use crate::description::ServerDescription;
+
+    fn root(value: TypedValue) -> TypedInput {
+        TypedInput {
+            name: "tool".into(),
+            args: Map::from([("arg".into(), value)]),
+        }
+    }
+
+    fn input(args: &str) -> Input {
+        Input::from_json_str(&format!(r#"{{"params":{{"tool":"tool","args":{args}}}}}"#)).unwrap()
+    }
+
+    #[test]
+    fn lowest_sufficient_bucket_then_lowest_address() {
+        let mut pools = Buckets::default();
+        for (capacity, key, label) in [
+            (8, 21, "first"),
+            (4, 12, "twelve"),
+            (8, 14, "fourteen"),
+            (8, 37, "second"),
+            (4, 11, "eleven"),
+            (1, 3, "three"),
+        ] {
+            pools.put(capacity, key, label);
+        }
+        pools.finish();
+        for (size, expected) in [
+            (5, "fourteen"),
+            (3, "eleven"),
+            (3, "twelve"),
+            (2, "first"),
+            (4, "second"),
+            (1, "three"),
+        ] {
+            assert_eq!(pools.take(size).map(|(_, v)| v), Some(expected));
+        }
+        assert!(pools.take(1).is_none());
+    }
+
+    #[test]
+    fn allocated_empty_map_has_a_reusable_address_and_no_placeholder() {
+        assert!(!SmolStr::default().is_heap_allocated());
+        let mut scratch = ValidationScratch::default();
+        scratch.drain_map(Map::new());
+        assert!(scratch.maps.0.is_empty());
+        let map = Map::with_capacity(1);
+        let capacity = map.capacity();
+        scratch.drain_map(map);
+        scratch.maps.finish();
+        let (address, mut map) = scratch.maps.take(1).unwrap();
+        assert!(map.is_empty());
+        assert_eq!(map.capacity(), capacity);
+        let entry = map.entry(SmolStr::default()).insert_entry(TypedValue::Null);
+        assert_eq!(ptr::from_ref(entry.key()).addr(), address);
+        assert!(scratch.pending.is_empty());
+    }
+
+    #[test]
+    fn capacity_index_contains_only_the_latest_harvest() {
+        let mut scratch = ValidationScratch::default();
+        for capacity in 1..=500 {
+            scratch.recycle(root(TypedValue::Array(Vec::with_capacity(capacity))));
+        }
+        scratch.recycle(root(TypedValue::Array(Vec::with_capacity(1))));
+        assert_eq!(scratch.vectors.0.len(), 1);
+        assert_eq!(scratch.vectors.0.first().unwrap().capacity, 1);
+        assert_eq!(scratch.maps.0.len(), 1);
+        scratch.recycle(TypedInput {
+            name: "tool".into(),
+            args: Map::new(),
+        });
+        assert!(scratch.vectors.0.is_empty());
+        assert!(scratch.maps.0.is_empty());
+    }
+
+    #[test]
+    fn recycled_boxes_are_handed_out_by_address() {
+        let mut boxes: Vec<_> = (0..8).map(|_| Box::new(TypedValue::Null)).collect();
+        boxes.sort_unstable_by_key(|b| ptr::from_ref(&**b).addr());
+        let expected: Vec<_> = boxes.iter().map(|b| ptr::from_ref(&**b).addr()).collect();
+        // The harvest pops the array's back first. This reversal makes unsorted
+        // handout descending for every allocator layout.
+        let values = boxes
+            .into_iter()
+            .rev()
+            .map(|value| TypedValue::Union { index: 0, value })
+            .collect();
+        let mut scratch = ValidationScratch::default();
+        scratch.recycle(root(TypedValue::Array(values)));
+        let obtained: Vec<_> = (0..expected.len())
+            .map(|_| (&mut scratch).boxed(TypedValue::Null))
+            .collect();
+        assert_eq!(
+            obtained
+                .iter()
+                .map(|b| ptr::from_ref(&**b).addr())
+                .collect::<Vec<_>>(),
+            expected
+        );
+    }
+
+    #[test]
+    fn recycles_additional_property_maps_and_their_children() {
+        let child = Box::new(TypedValue::Integer(7));
+        let box_address = ptr::from_ref(&*child).addr();
+        let mut additional = Map::with_capacity(16);
+        additional.insert(
+            "child".into(),
+            TypedValue::Ref {
+                name: "N".into(),
+                val: child,
+            },
+        );
+        let capacity = additional.capacity();
+        let address = ptr::from_ref(additional.keys().next().unwrap()).addr();
+        let value = TypedValue::Object {
+            properties: Map::new(),
+            additional_properties: additional,
+            declared_shape: crate::data::DeclaredObjectShape {
+                property_names: vec![],
+                has_additional_properties: true,
+            },
+        };
+        let mut scratch = ValidationScratch::default();
+        scratch.recycle(root(value));
+        let (observed, map) = scratch.maps.take(capacity).unwrap();
+        assert_eq!(observed, address);
+        assert!(map.is_empty());
+        assert_eq!(scratch.boxes.len(), 1);
+        assert_eq!(
+            ptr::from_ref(&*scratch.boxes.pop().unwrap()).addr(),
+            box_address
+        );
+    }
+
+    #[test]
+    fn recycled_allocated_empty_map_has_no_placeholder_on_the_server_path() {
+        let server = ServerDescription::from_json_str(r#"{"name":"tool","inputSchema":{"type":"object","properties":{"arg":{"type":"object","properties":{"a":{"type":"integer"}},"additionalProperties":{"type":"integer"}}}}}"#).unwrap();
+        let call = input(r#"{"arg":{"extra":7}}"#);
+        let mut scratch = ValidationScratch::default();
+        for _ in 0..3 {
+            let typed = server.validate_input_with(&call, &mut scratch).unwrap();
+            let Some(TypedValue::Object {
+                properties,
+                additional_properties,
+                ..
+            }) = typed.get_arg("arg")
+            else {
+                panic!()
+            };
+            assert!(properties.is_empty());
+            assert!(properties.capacity() > 0);
+            assert_eq!(additional_properties.len(), 1);
+            assert!(matches!(
+                additional_properties.get("extra"),
+                Some(TypedValue::Integer(7))
+            ));
+            assert_eq!(typed.get_args().count(), 1);
+            scratch.recycle(typed);
+        }
+    }
+
+    #[test]
+    fn inventories_replace_and_keep_no_values() {
+        fn assert_send<T: Send>() {}
+        assert_send::<ValidationScratch>();
+        let mut scratch = ValidationScratch::default();
+        let mut a = Vec::with_capacity(32);
+        a.push(TypedValue::Union {
+            index: 2,
+            value: Box::new(TypedValue::String("private".into())),
+        });
+        let first = root(TypedValue::Tuple(a));
+        let second = first.clone();
+        scratch.recycle(second);
+        scratch.recycle(first);
+        assert_eq!(
+            (
+                scratch.vectors.len(),
+                scratch.maps.len(),
+                scratch.boxes.len()
+            ),
+            (1, 1, 1)
+        );
+        assert_eq!(
+            format!("{scratch:?}"),
+            "ValidationScratch { vectors: 1, maps: 1, boxes: 1 }"
+        );
+        assert_eq!((&mut scratch).map(0).capacity(), 0);
+        assert_eq!((&mut scratch).vector(0).capacity(), 0);
+        assert!((&mut scratch).vector(32).is_empty());
+        assert!((&mut scratch).map(1).is_empty());
+        assert!(matches!(
+            scratch.boxes.pop().as_deref(),
+            Some(TypedValue::Null)
+        ));
+        scratch.recycle(root(TypedValue::Null));
+        assert_eq!(
+            (
+                scratch.vectors.len(),
+                scratch.maps.len(),
+                scratch.boxes.len()
+            ),
+            (0, 1, 0)
+        );
+    }
+
+    #[test]
+    fn owned_read_recycle_and_destroy_on_small_stack() {
+        std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(|| {
+                let mut tree = TypedValue::Null;
+                for _ in 0..50_000 {
+                    tree = TypedValue::Ref {
+                        name: "N".into(),
+                        val: Box::new(tree),
+                    };
+                }
+                let mut read = &tree;
+                let mut depth = 0;
+                while let TypedValue::Ref { val, .. } = read {
+                    read = val;
+                    depth += 1;
+                }
+                assert_eq!(depth, 50_000);
+                let mut scratch = ValidationScratch::default();
+                scratch.recycle(root(tree));
+                assert_eq!(scratch.boxes.len(), depth);
+                drop(scratch);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn server_input_output_shapes_errors_and_independent_workers() {
+        let schema = r#"{"type":"object","properties":{"empty":{"type":"object","properties":{}},"record":{"type":"object","properties":{"n":{"type":"integer"}}},"tags":{"type":"object","additionalProperties":{"type":"boolean"}},"raw":{}},"required":["record"]}"#;
+        let server = ServerDescription::from_json_str(&format!(
+            r#"{{"name":"tool","inputSchema":{schema},"outputSchema":{schema}}}"#
+        ))
+        .unwrap();
+        let args = r#"{"empty":{},"record":{"n":321},"tags":{"x":true},"raw":[{"a":[1,2]}]}"#;
+        let good = input(args);
+        let out = Output::from_json_str(&format!(r#"{{"result":{{"structuredContent":{args}}}}}"#))
+            .unwrap();
+        let check = |key: &str, val: &TypedValue| {
+            if key == "raw" {
+                assert!(matches!(val, TypedValue::Unknown(_)));
+                return;
+            }
+            let TypedValue::Object {
+                properties,
+                additional_properties,
+                declared_shape,
+            } = val
+            else {
+                panic!()
+            };
+            assert_eq!(declared_shape.properties_empty(), key != "record");
+            assert_eq!(declared_shape.has_additional_properties, key == "tags");
+            match key {
+                "empty" => assert!(properties.is_empty() && additional_properties.is_empty()),
+                "record" => assert!(matches!(
+                    properties.get("n"),
+                    Some(TypedValue::Integer(321))
+                )),
+                "tags" => assert!(matches!(
+                    additional_properties.get("x"),
+                    Some(TypedValue::Bool(true))
+                )),
+                _ => panic!(),
+            }
+        };
+        std::thread::scope(|scope| {
+            for _ in 0..2 {
+                scope.spawn(|| {
+                    let mut scratch = ValidationScratch::default();
+                    let held = server.validate_input_with(&good, &mut scratch).unwrap();
+                    for _ in 0..3 {
+                        let result = server.validate_input_with(&good, &mut scratch).unwrap();
+                        for (name, value) in result.get_args() {
+                            check(name, value);
+                        }
+                        scratch.recycle(result);
+                        for bad in [
+                            input("{}"),
+                            input(r#"{"record":{"n":false}}"#),
+                            input(r#"{"record":{},"z":1}"#),
+                        ] {
+                            assert_eq!(
+                                format!(
+                                    "{:?}",
+                                    server.validate_input_with(&bad, &mut scratch).unwrap_err()
+                                ),
+                                format!("{:?}", server.validate_input(&bad).unwrap_err())
+                            );
+                        }
+                        let result = server
+                            .validate_output_with("tool", &out, &mut scratch)
+                            .unwrap();
+                        for (name, value) in result.get_results() {
+                            check(name, value);
+                        }
+                        scratch.recycle_output(result);
+                    }
+                    drop(scratch);
+                    for (name, value) in held.get_args() {
+                        check(name, value);
+                    }
+                });
+            }
+        });
+    }
+}

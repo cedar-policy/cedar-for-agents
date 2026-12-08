@@ -142,6 +142,12 @@ impl JsonParser {
         }
     }
 
+    // Growing the output vector needs no parser state. Keep that work off the recursive frame.
+    #[inline(never)]
+    fn push_item(items: &mut Vec<LocatedValue>, item: LocatedValue) {
+        items.push(item);
+    }
+
     fn get_array(&mut self, loc: &Loc) -> Result<LocatedValue, ParseError> {
         let mut items = Vec::new();
         let mut maybe_empty = true;
@@ -169,7 +175,7 @@ impl JsonParser {
             };
             maybe_empty = false;
 
-            items.push(item);
+            Self::push_item(&mut items, item);
 
             let token = self.tokenizer.get_token()?;
             match token.kind() {

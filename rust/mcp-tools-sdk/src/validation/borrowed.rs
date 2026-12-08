@@ -7,6 +7,7 @@
 
 use super::{description, AddrBuild, DeclaredObjectShape, Failure, SmolStr, TypeDefs, TypedValue};
 use crate::constraints::CheckedType as Schema;
+use crate::data::scratch::Buffers;
 use crate::data::Value;
 use crate::err::ValidationError;
 use crate::parser::json_value::LocatedValue;
@@ -175,7 +176,11 @@ impl<'s> Arm<'s> {
         }
     }
 
-    fn build<'v>(self, raw: &'v LocatedValue) -> Result<TypedValue, Failure<'v>> {
+    fn build<'v>(
+        self,
+        raw: &'v LocatedValue,
+        buffers: &mut impl Buffers,
+    ) -> Result<TypedValue, Failure<'v>> {
         if let Some((reference, _, _)) = self.reference {
             visit(reference);
         }
@@ -187,13 +192,13 @@ impl<'s> Arm<'s> {
                 let properties = if let Some(member) = members.get(name.as_str()) {
                     visit(field);
                     let value = build_scalar(field, member).ok_or(Failure::Type)?;
-                    HashMap::from([(name.clone(), value)])
+                    buffers.singleton(name.clone(), value)
                 } else {
-                    HashMap::new()
+                    buffers.map(0)
                 };
                 TypedValue::Object {
                     properties,
-                    additional_properties: HashMap::new(),
+                    additional_properties: buffers.map(0),
                     declared_shape: DeclaredObjectShape {
                         property_names: vec![name.clone()],
                         has_additional_properties: false,
@@ -204,7 +209,7 @@ impl<'s> Arm<'s> {
         Ok(match self.reference {
             Some((_, name, _)) => TypedValue::Ref {
                 name: name.clone(),
-                val: Box::new(value),
+                val: buffers.boxed(value),
             },
             None => value,
         })
@@ -304,9 +309,13 @@ impl<'s> Items<'s> {
         }
     }
 
-    fn build<'v>(&self, raw: &'v LocatedValue) -> Result<TypedValue, Failure<'v>> {
+    fn build<'v>(
+        &self,
+        raw: &'v LocatedValue,
+        buffers: &mut impl Buffers,
+    ) -> Result<TypedValue, Failure<'v>> {
         let (schema, arms, disjoint) = match self {
-            Self::Single(arm) => return arm.build(raw),
+            Self::Single(arm) => return arm.build(raw, buffers),
             Self::Union {
                 schema,
                 arms,
@@ -328,9 +337,10 @@ impl<'s> Items<'s> {
                 accept_scalar(node, raw).is_ok()
             };
             if matches {
+                let value = arm.build(raw, buffers)?;
                 return Ok(TypedValue::Union {
                     index,
-                    value: Box::new(arm.build(raw)?),
+                    value: buffers.boxed(value),
                 });
             }
             visit(arm.reference.map_or(node, |(reference, _, _)| reference));
@@ -343,6 +353,7 @@ pub(super) fn try_array(
     types: &description::Parameters,
     vals: &HashMap<SmolStr, LocatedValue>,
     defs: &TypeDefs,
+    buffers: &mut impl Buffers,
 ) -> Option<Result<HashMap<SmolStr, TypedValue>, ValidationError>> {
     let [property] = types.properties.as_slice() else {
         return None;
@@ -401,19 +412,19 @@ pub(super) fn try_array(
                 }
             }
             visit(array);
-            let mut typed = Vec::with_capacity(items.len());
+            let mut typed = buffers.vector(items.len());
             for item in items {
-                typed.push(plan.build(item)?);
+                typed.push(plan.build(item, buffers)?);
             }
             let value = TypedValue::Array(typed);
             let value = match outer {
                 Some((index, _)) => TypedValue::Union {
                     index,
-                    value: Box::new(value),
+                    value: buffers.boxed(value),
                 },
                 None => value,
             };
-            Ok(HashMap::from([(property.name.clone(), value)]))
+            Ok(buffers.singleton(property.name.clone(), value))
         })()
         .map_err(Failure::into_error),
     )

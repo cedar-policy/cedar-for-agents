@@ -374,7 +374,7 @@ impl ToolDescription {
         input: &Input,
         type_defs: HashMap<SmolStr, PropertyTypeDef>,
     ) -> Result<data::TypedInput, ValidationError> {
-        validate_input(self, input, type_defs)
+        validate_input(self, input, type_defs, data::scratch::Ordinary)
     }
 
     /// Validates the `Output` matches this `ToolDescription`'s output schema.
@@ -383,7 +383,7 @@ impl ToolDescription {
         output: &Output,
         type_defs: HashMap<SmolStr, PropertyTypeDef>,
     ) -> Result<data::TypedOutput, ValidationError> {
-        validate_output(self, output, type_defs)
+        validate_output(self, output, type_defs, data::scratch::Ordinary)
     }
 }
 
@@ -431,12 +431,41 @@ impl ServerDescription {
         Self::from_json_str(&contents)
     }
 
+    /// Validate a tool input with caller-owned storage for the result's containers.
+    /// The caller may keep the owned result or return it to the scratch for reuse.
+    pub fn validate_input_with(
+        &self,
+        input: &Input,
+        scratch: &mut data::ValidationScratch,
+    ) -> Result<data::TypedInput, ValidationError> {
+        let tool = self
+            .tools
+            .get(input.name())
+            .ok_or_else(|| ValidationError::tool_not_found(input.name().into()))?;
+        validate_input(tool, input, self.type_defs.type_defs.clone(), scratch)
+    }
+
     /// Validate the `Input` against the corresponding tool within this `ServerDescription`
     pub fn validate_input(&self, input: &Input) -> Result<data::TypedInput, ValidationError> {
         match self.tools.get(input.name()) {
             Some(tool) => tool.validate_input(input, self.type_defs.type_defs.clone()),
             None => Err(ValidationError::tool_not_found(input.name().into())),
         }
+    }
+
+    /// Validate a tool output with caller-owned storage for the result's containers.
+    /// The caller may keep the owned result or return it to the scratch for reuse.
+    pub fn validate_output_with(
+        &self,
+        tool_name: &str,
+        output: &Output,
+        scratch: &mut data::ValidationScratch,
+    ) -> Result<data::TypedOutput, ValidationError> {
+        let tool = self
+            .tools
+            .get(tool_name)
+            .ok_or_else(|| ValidationError::tool_not_found(tool_name.into()))?;
+        validate_output(tool, output, self.type_defs.type_defs.clone(), scratch)
     }
 
     /// Validate the `Output` against the corresponding tool within this `ServerDescription`
