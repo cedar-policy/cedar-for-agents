@@ -3405,8 +3405,11 @@ namespace Test2 {
             ("outerTag", "CDRG26___Tag_outerTag"),
             ("outerTag", "outerTagTag"),
         ];
-        for flatten in [false, true] {
-            let config = SchemaGeneratorConfig::default().flatten_namespaces(flatten);
+        for (flatten, dedup) in [(false, false), (true, false), (false, true), (true, true)] {
+            // Deduplication collects fingerprints for the tag types as well.
+            let config = SchemaGeneratorConfig::default()
+                .flatten_namespaces(flatten)
+                .deduplicate_entity_types(dedup);
             let mut gen = SchemaGenerator::new_with_config(test_schema_stub(), config)
                 .expect("Failed to create schema generator");
             gen.add_action_from_tool_description(&tool)

@@ -19,6 +19,7 @@ use std::sync::Arc;
 
 use cedar_policy_core::ast::{
     Context, Eid, Entity, EntityType, EntityUID, InternalName, Name, Request, RestrictedExpr,
+    UnreservedId,
 };
 use cedar_policy_core::entities::Entities;
 use cedar_policy_core::parser::err::ParseErrors;
@@ -340,7 +341,8 @@ impl RequestGenerator {
         let mut entities = Entities::new();
         let mut exprs = HashMap::new();
         for (name, arg) in vals {
-            let (expr, new_entities) = self.val_to_cedar(arg, type_defs, namespace, name)?;
+            let (expr, new_entities) =
+                self.val_to_cedar(arg, type_defs, namespace, &identifiers::encoded_id(name))?;
             entities = entities.add_entities(
                 new_entities.into_iter().map(Arc::from),
                 None::<&cedar_policy_core::validator::CoreSchema<'_>>,
@@ -352,12 +354,14 @@ impl RequestGenerator {
         Ok((RestrictedExpr::record(exprs)?, entities))
     }
 
+    /// `ty_name` is the identifier the schema generator derived for the type of `val`, not the
+    /// raw MCP name.
     fn val_to_cedar(
         &self,
         val: &TypedValue,
         type_defs: &TypeDefsInfo,
         namespace: Option<&Name>,
-        ty_name: &str,
+        ty_name: &UnreservedId,
     ) -> Result<(RestrictedExpr, Entities), RequestGeneratorError> {
         match val {
             TypedValue::Null => {
@@ -489,9 +493,9 @@ impl RequestGenerator {
                 let mut pairs = HashMap::new();
                 let mut entities = Entities::new();
                 for (i, val) in vals.iter().enumerate() {
-                    let sub_ty_name = format!("Proj{i}");
+                    let sub_ty_name = identifiers::encoded_id(&format!("Proj{i}"));
                     let name = format!("proj{i}").to_smolstr();
-                    let sub_namespace: Name = identifiers::encoded_id(ty_name).into();
+                    let sub_namespace: Name = ty_name.clone().into();
                     let sub_namespace = sub_namespace.qualify_with_name(namespace);
                     let (expr, new_entities) =
                         self.val_to_cedar(val, type_defs, Some(&sub_namespace), &sub_ty_name)?;
@@ -506,9 +510,9 @@ impl RequestGenerator {
                 Ok((RestrictedExpr::record(pairs)?, entities))
             }
             TypedValue::Union { index, value } => {
-                let sub_ty_name = format!("TypeChoice{}", index);
+                let sub_ty_name = identifiers::encoded_id(&format!("TypeChoice{index}"));
                 let name = format!("typeChoice{}", index).to_smolstr();
-                let sub_namespace: Name = identifiers::encoded_id(ty_name).into();
+                let sub_namespace: Name = ty_name.clone().into();
                 let sub_namespace = sub_namespace.qualify_with_name(namespace);
                 let (expr, entities) =
                     self.val_to_cedar(value, type_defs, Some(&sub_namespace), &sub_ty_name)?;
@@ -525,17 +529,20 @@ impl RequestGenerator {
                 // when `properties.is_empty() && additional_properties.is_none()`, and emits
                 // a record (vs. entity-with-tags) when `objects_as_records && tags.is_none()`.
                 if self.config.inline_empty_records
-                    && declared_shape.properties_empty
+                    && declared_shape.properties_empty()
                     && !declared_shape.has_additional_properties
                 {
                     return Ok((RestrictedExpr::record(std::iter::empty())?, Entities::new()));
                 }
 
-                let sub_namespace: Name = identifiers::encoded_id(ty_name).into();
+                let sub_namespace: Name = ty_name.clone().into();
                 let sub_namespace = sub_namespace.qualify_with_name(namespace);
 
                 let mut entities = Entities::new();
+                // `tag_ty_name` is the type name of every value in `props`; `None` derives the
+                // name from each key, as for declared properties.
                 let into_pairs = |props: &HashMap<SmolStr, TypedValue>,
+                                  tag_ty_name: Option<&UnreservedId>,
                                   entities: &mut Entities|
                  -> Result<
                     HashMap<SmolStr, RestrictedExpr>,
@@ -543,8 +550,11 @@ impl RequestGenerator {
                 > {
                     let mut pairs = HashMap::new();
                     for (name, val) in props.iter() {
+                        let val_ty_name = tag_ty_name
+                            .cloned()
+                            .unwrap_or_else(|| identifiers::encoded_id(name));
                         let (expr, new_entities) =
-                            self.val_to_cedar(val, type_defs, Some(&sub_namespace), name.as_ref())?;
+                            self.val_to_cedar(val, type_defs, Some(&sub_namespace), &val_ty_name)?;
                         let old_entities = std::mem::replace(entities, Entities::new());
                         *entities = old_entities.add_entities(
                             new_entities.into_iter().map(Arc::from),
@@ -557,8 +567,13 @@ impl RequestGenerator {
                     Ok(pairs)
                 };
 
-                let pairs = into_pairs(properties, &mut entities)?;
-                let tags = into_pairs(additional_properties, &mut entities)?;
+                // Tag values have the type the schema generator declared for the object's tags.
+                let tag_ty_name = identifiers::tag_type_name(
+                    ty_name,
+                    declared_shape.property_names.iter().map(SmolStr::as_str),
+                );
+                let pairs = into_pairs(properties, None, &mut entities)?;
+                let tags = into_pairs(additional_properties, Some(&tag_ty_name), &mut entities)?;
 
                 if !declared_shape.has_additional_properties && self.config.objects_as_records {
                     Ok((RestrictedExpr::record(pairs)?, entities))
@@ -594,9 +609,12 @@ impl RequestGenerator {
                     Ok((RestrictedExpr::val(euid), entities))
                 }
             }
-            TypedValue::Ref { name, val } => {
-                self.val_to_cedar(val, type_defs, type_defs.get(name), name.as_str())
-            }
+            TypedValue::Ref { name, val } => self.val_to_cedar(
+                val,
+                type_defs,
+                type_defs.get(name),
+                &identifiers::encoded_id(name),
+            ),
         }
     }
 
@@ -605,17 +623,16 @@ impl RequestGenerator {
     /// in the source namespaces is sufficient to resolve the deduplicated type.
     fn resolved_ty(
         &self,
-        ty_name: &str,
+        id: &UnreservedId,
         namespace: Option<&Name>,
     ) -> Result<EntityType, ParseErrors> {
-        // Derive the identifier the schema generator used for `ty_name`. An `UnreservedId`
-        // never contains `::`, so a name cannot inject entity types into unintended namespaces.
-        let id = identifiers::encoded_id(ty_name);
+        // An `UnreservedId` never contains `::`, so a name cannot inject entity types into
+        // unintended namespaces.
         let ty = EntityType::from(Name::from(id.clone()));
 
         if let Some(ref resolved) = self.resolved_dedup {
             let dedup_info = resolved.iter().find(|(fp, info)| {
-                fp.base_name() == &id && info.source_namespaces.contains(&namespace.cloned())
+                fp.base_name() == id && info.source_namespaces.contains(&namespace.cloned())
             });
             if let Some((_, info)) = dedup_info {
                 Ok(ty.qualify_with(info.lca_namespace.as_ref()))
@@ -1261,7 +1278,12 @@ mod test {
         let type_defs = TypeDefsInfo::new();
         let namespace = Some("Test".parse().unwrap());
         let (expr, entities) = request_generator
-            .val_to_cedar(val, &type_defs, namespace.as_ref(), "test_type")
+            .val_to_cedar(
+                val,
+                &type_defs,
+                namespace.as_ref(),
+                &identifiers::encoded_id("test_type"),
+            )
             .expect(&format!(
                 "Failed to convert {:?} to Cedar expression and entities",
                 val
@@ -1389,7 +1411,7 @@ mod test {
                     &TypedValue::Float(1.0000000000000002),
                     &type_defs,
                     namespace.as_ref(),
-                    "test_type",
+                    &identifiers::encoded_id("test_type"),
                 )
                 .unwrap();
             let (expr_b, _) = request_generator
@@ -1397,7 +1419,7 @@ mod test {
                     &TypedValue::Float(1.0000000000000004),
                     &type_defs,
                     namespace.as_ref(),
-                    "test_type",
+                    &identifiers::encoded_id("test_type"),
                 )
                 .unwrap();
             assert_ne!(expr_a, expr_b, "Adjacent floats must produce distinct EIDs");
@@ -1637,6 +1659,122 @@ mod test {
                 matches!(map.get("metadata").map(Value::value_kind), Some(ValueKind::Record(mkvs)) if mkvs.is_empty())
             })
         });
+    }
+
+    /// Tag values are entities (enum or object) of the type the schema declares for the
+    /// object's tags, `<object>Tag` or the renamed type when a property is named `<object>Tag`,
+    /// not of a type named after the key. Validating the generated entities against the schema
+    /// checks the tag types.
+    #[test]
+    fn test_generate_request_tag_values_have_declared_tag_type() {
+        let tag_enum = r#"{"type": "string", "enum": ["a", "b"]}"#;
+        let tag_obj = r#"{"type": "object", "properties": {"x": {"type": "string"}}}"#;
+        let nested_tags = format!(r#"{{"type": "object", "additionalProperties": {tag_enum}}}"#);
+        let nested_conflict = format!(
+            r#"{{"type": "object", "properties": {{"mTagTag": {tag_obj}}}, "additionalProperties": {tag_enum}}}"#
+        );
+        // `(object name, declared properties, additionalProperties, value)`
+        let cases = [
+            ("m", "", tag_enum, r#"{"k": "a"}"#),
+            ("m", "", tag_obj, r#"{"k": {"x": "s"}}"#),
+            (
+                "m",
+                "",
+                &format!(r#"{{"type": "array", "items": {tag_enum}}}"#),
+                r#"{"k": ["a", "b"]}"#,
+            ),
+            // A property named `<object>Tag`: the tag type is renamed, the property keeps its name.
+            (
+                "m",
+                &format!(r#""mTag": {tag_obj}"#),
+                tag_enum,
+                r#"{"mTag": {"x": "s"}, "k": "a"}"#,
+            ),
+            (
+                "m",
+                &format!(r#""mTag": {tag_obj}"#),
+                tag_obj,
+                r#"{"mTag": {"x": "s"}, "k": {"x": "s"}}"#,
+            ),
+            // Tag values that are objects with tags of their own, with and without a property
+            // named like the nested tag type.
+            ("m", "", &nested_tags, r#"{"k": {"j": "a"}}"#),
+            (
+                "m",
+                "",
+                &nested_conflict,
+                r#"{"k": {"mTagTag": {"x": "s"}, "j": "a"}}"#,
+            ),
+            // Names that are not identifiers.
+            ("my-obj", "", tag_enum, r#"{"k": "a"}"#),
+            (
+                "my-obj",
+                r#""my-objTag": {"type": "string"}"#,
+                tag_enum,
+                r#"{"k": "a"}"#,
+            ),
+        ];
+        for (flatten, dedup) in [(false, false), (true, false), (false, true), (true, true)] {
+            for (name, props, additional, value) in &cases {
+                // Two tools with the same input, so that deduplication has something to merge.
+                let tool = |tool_name: &str| {
+                    format!(
+                        r#"{{"name": "{tool_name}", "description": "d", "inputSchema": {{"json": {{
+                            "type": "object",
+                            "properties": {{"{name}": {{
+                                "type": "object",
+                                "properties": {{{props}}},
+                                "additionalProperties": {additional}
+                            }}}},
+                            "required": ["{name}"]
+                        }}}}}}"#
+                    )
+                };
+                let tools = format!(
+                    r#"{{"result": {{"tools": [{}, {}]}}}}"#,
+                    tool("test_tool"),
+                    tool("other_tool")
+                );
+                let config = SchemaGeneratorConfig::default()
+                    .flatten_namespaces(flatten)
+                    .deduplicate_entity_types(dedup);
+                let mut schema_generator = get_schema_generator(config);
+                schema_generator
+                    .add_actions_from_server_description(
+                        &ServerDescription::from_json_str(&tools).expect("Failed to parse tools"),
+                    )
+                    .expect("Failed to add server description");
+                let request_generator = schema_generator
+                    .new_request_generator()
+                    .expect("Failed to create request generator");
+                let input = Input::from_json_str(&format!(
+                    r#"{{"params": {{"tool": "test_tool", "args": {{"{name}": {value}}}}}}}"#
+                ))
+                .expect("Failed to parse input");
+                let principal = r#"Test::user::"""#.parse::<EntityUID>().unwrap();
+                let resource = r#"Test::resource::"""#.parse::<EntityUID>().unwrap();
+                let result = request_generator.generate_request(
+                    principal,
+                    resource,
+                    Context::empty(),
+                    Entities::new(),
+                    &input,
+                    None,
+                );
+                let label = format!("{name} {additional} flatten={flatten} dedup={dedup}");
+                assert!(result.is_ok(), "{label}: {:?}", result.as_ref().err());
+                let (_, entities) = result.unwrap();
+                let validated = Entities::from_entities(
+                    entities.iter().cloned(),
+                    Some(&cedar_policy_core::validator::CoreSchema::new(
+                        &request_generator.schema,
+                    )),
+                    cedar_policy_core::entities::TCComputation::AssumeAlreadyComputed,
+                    cedar_policy_core::extensions::Extensions::all_available(),
+                );
+                assert!(validated.is_ok(), "{label}: {:?}", validated.err());
+            }
+        }
     }
 
     /// Regression: `inline_empty_records` decides from the *declared* shape, not the
@@ -1982,7 +2120,12 @@ mod test {
             let num = str_to_number(input);
             let val = TypedValue::Number(num);
             let (expr, _) = request_gen
-                .val_to_cedar(&val, &type_defs, namespace.as_ref(), "test_type")
+                .val_to_cedar(
+                    &val,
+                    &type_defs,
+                    namespace.as_ref(),
+                    &identifiers::encoded_id("test_type"),
+                )
                 .unwrap_or_else(|_| panic!("Failed to convert Number({}) to Cedar", input));
             let expected_expr = RestrictedExpr::from_str(expected).unwrap();
             assert_eq!(
@@ -3172,7 +3315,12 @@ mod test {
 
         let val = TypedValue::Tuple(vec![TypedValue::Bool(true), TypedValue::Integer(42)]);
         let (expr, _entities) = request_generator
-            .val_to_cedar(&val, &type_defs, namespace.as_ref(), "myTuple")
+            .val_to_cedar(
+                &val,
+                &type_defs,
+                namespace.as_ref(),
+                &identifiers::encoded_id("myTuple"),
+            )
             .expect("Failed to convert Tuple to Cedar");
 
         assert_eq!(expr.to_string(), "{proj0: true, proj1: 42}");
@@ -3295,7 +3443,12 @@ mod test {
         ];
         for (label, val, expected) in vals {
             let (expr, _) = request_generator
-                .val_to_cedar(val, &type_defs, namespace.as_ref(), "foo::bar")
+                .val_to_cedar(
+                    val,
+                    &type_defs,
+                    namespace.as_ref(),
+                    &identifiers::encoded_id("foo::bar"),
+                )
                 .unwrap_or_else(|e| panic!("{label}: {e}"));
             assert_eq!(&expr.to_string(), expected, "{label}");
         }
@@ -3304,12 +3457,17 @@ mod test {
             properties: HashMap::new(),
             additional_properties: HashMap::new(),
             declared_shape: mcp_tools_sdk::data::DeclaredObjectShape {
-                properties_empty: true,
+                property_names: vec![],
                 has_additional_properties: false,
             },
         };
         let (_, entities) = request_generator
-            .val_to_cedar(&object, &type_defs, namespace.as_ref(), "foo::bar")
+            .val_to_cedar(
+                &object,
+                &type_defs,
+                namespace.as_ref(),
+                &identifiers::encoded_id("foo::bar"),
+            )
             .expect("Object");
         let types: Vec<String> = entities
             .iter()

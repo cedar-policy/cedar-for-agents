@@ -1940,7 +1940,7 @@ mod test {
                 r#""additionalProperties": { "type": "string" },"#,
                 "",
                 data::DeclaredObjectShape {
-                    properties_empty: true,
+                    property_names: vec![],
                     has_additional_properties: true,
                 },
             ),
@@ -1948,7 +1948,7 @@ mod test {
                 "",
                 r#""a": { "type": "string" }"#,
                 data::DeclaredObjectShape {
-                    properties_empty: false,
+                    property_names: vec!["a".into()],
                     has_additional_properties: false,
                 },
             ),
@@ -1956,7 +1956,7 @@ mod test {
                 "",
                 "",
                 data::DeclaredObjectShape {
-                    properties_empty: true,
+                    property_names: vec![],
                     has_additional_properties: false,
                 },
             ),

@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Tool, property and `$defs` (JSON subschemas) names that are not valid Cedar identifiers (e.g. `get-weather`, `@odata.type`, names with spaces or colons) are now accepted. The generator derives a valid identifier for the namespace and type names it emits, keeping the original name on action ids and record attribute keys. Names that are already valid identifiers are unchanged, so schemas for such names do not change (#267).
 
 ### Fixed
+- The request generator emitted tag values that are entities (enum or object values of `additionalProperties`) with an entity type named after the tag's key, e.g. `...::m::k`. The schema declares them as `...::m::mTag`, so policies on those tag values never matched. They now use the declared tag type, including the renamed one described below.
 - An object with `additionalProperties` and a property named `<object>Tag` (e.g. `foo` with a property `fooTag`) made generation fail with a conflicting name error, because the entity type for the object's tags is named `<object>Tag` and is declared next to the types of its properties. In that case only, the tag type is now named `CDRG26___Tag_<object>` (e.g. `CDRG26___Tag_foo`) and the property keeps its name. Tag types of all other objects are unchanged (#278).
 
 ### Changed
