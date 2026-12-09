@@ -728,20 +728,20 @@ impl SchemaGenerator {
                     );
                 }
                 if let Some(additional) = additional_properties {
-                    // The tag type's base name is `{obj_name}Tag`, already a derived
-                    // identifier, matching `cedar_type_from_property_type`. It must not go
-                    // through `collect_enum_fingerprints_from_property_type`, which would
-                    // derive it a second time.
-                    if let Ok(tag_name) =
-                        UnreservedId::from_normalized_str(&format!("{obj_name}Tag"))
-                    {
-                        Self::collect_enum_fingerprints_from_derived_name(
-                            &tag_name,
-                            additional.as_ref(),
-                            &child_ns,
-                            dedup_map,
-                        );
-                    }
+                    // `tag_type_name` gives an already derived identifier, the same one
+                    // `cedar_type_from_property_type` uses. It must not go through
+                    // `collect_enum_fingerprints_from_property_type`, which would derive it a
+                    // second time.
+                    let tag_name = identifiers::tag_type_name(
+                        &obj_name,
+                        properties.iter().map(Property::name),
+                    );
+                    Self::collect_enum_fingerprints_from_derived_name(
+                        &tag_name,
+                        additional.as_ref(),
+                        &child_ns,
+                        dedup_map,
+                    );
                 }
 
                 if is_leaf_record(property_type) {
@@ -837,16 +837,16 @@ impl SchemaGenerator {
                     );
                 }
                 if let Some(additional) = additional_properties {
-                    if let Ok(tag_name) =
-                        UnreservedId::from_normalized_str(&format!("{base_name}Tag"))
-                    {
-                        Self::collect_enum_fingerprints_from_derived_name(
-                            &tag_name,
-                            additional.as_ref(),
-                            &child_ns,
-                            dedup_map,
-                        );
-                    }
+                    let tag_name = identifiers::tag_type_name(
+                        base_name,
+                        properties.iter().map(Property::name),
+                    );
+                    Self::collect_enum_fingerprints_from_derived_name(
+                        &tag_name,
+                        additional.as_ref(),
+                        &child_ns,
+                        dedup_map,
+                    );
                 }
                 if is_leaf_record(property_type) {
                     let fingerprint =
@@ -1799,7 +1799,8 @@ impl SchemaGenerator {
                 let ns = Some(ns.qualify_with_name(namespace.as_ref()));
                 self.add_namespace(ns.clone());
 
-                let tag_name = format!("{ty_name}Tag").parse()?;
+                let tag_name =
+                    identifiers::tag_type_name(&ty_name, properties.iter().map(Property::name));
 
                 let tags = match additional_properties {
                     Some(ptype) => Some(self.cedar_type_from_property_type(
@@ -3358,6 +3359,76 @@ namespace Test2 {
 
         gen.add_action_from_tool_description(&good_tool())
             .expect("Generator should accept a valid tool after a failed server description");
+    }
+
+    /// An object with `additionalProperties` and a property named `<object>Tag` used to fail with
+    /// a conflicting name error. The tag type is now renamed (deterministically) in that case only.
+    #[test]
+    fn test_tag_type_renamed_when_property_has_same_name() {
+        let tag = r#"{"type": "object", "properties": {"x": {"type": "string"}}}"#;
+        let tool = format!(
+            r#"{{
+    "name": "t",
+    "description": "d",
+    "parameters": {{
+        "type": "object",
+        "properties": {{
+            "foo": {{"type": "object", "properties": {{"fooTag": {tag}}}, "additionalProperties": {tag}}},
+            "bar": {{"type": "object", "additionalProperties": {tag}}},
+            "enum": {{
+                "type": "object",
+                "properties": {{"enumTag": {{"type": "string", "enum": ["a", "b"]}}}},
+                "additionalProperties": {{"type": "string", "enum": ["a", "b"]}}
+            }},
+            "outer": {{
+                "type": "object",
+                "additionalProperties": {{
+                    "type": "object",
+                    "properties": {{"outerTagTag": {tag}}},
+                    "additionalProperties": {tag}
+                }}
+            }}
+        }}
+    }}
+}}"#
+        );
+        let tool = ToolDescription::from_json_str(&tool).expect("Failed to parse tool description");
+        // `(object, type the object has tags of)`; the type is only qualified by the object's
+        // namespace, which depends on `flatten_namespaces`.
+        let tags = [
+            ("foo", "CDRG26___Tag_foo"),
+            ("foo", "fooTag"),
+            ("bar", "barTag"),
+            ("enum", "CDRG26___Tag_enum"),
+            ("enum", "enumTag"),
+            ("outer", "outerTag"),
+            ("outerTag", "CDRG26___Tag_outerTag"),
+            ("outerTag", "outerTagTag"),
+        ];
+        for flatten in [false, true] {
+            let config = SchemaGeneratorConfig::default().flatten_namespaces(flatten);
+            let mut gen = SchemaGenerator::new_with_config(test_schema_stub(), config)
+                .expect("Failed to create schema generator");
+            gen.add_action_from_tool_description(&tool)
+                .expect("Generation should succeed when a property is named like the tag type");
+            let schema = gen.get_schema_as_str();
+            let qualified = |obj: &str, ty: &str| match (flatten, obj) {
+                (false, "outerTag") => format!("Test::t::Input::outer::outerTag::{ty}"),
+                (false, _) => format!("Test::t::Input::{obj}::{ty}"),
+                (true, "outerTag") => format!("Test::t_Input_outer_outerTag_{ty}"),
+                (true, _) => format!("Test::t_Input_{obj}_{ty}"),
+            };
+            // The renamed tag type is used for the tags, the property keeps its name, and
+            // objects without a conflict keep `<object>Tag`.
+            for (obj, ty) in tags {
+                let expected = qualified(obj, ty);
+                assert!(
+                    schema.contains(&expected),
+                    "missing `{expected}` in\n{schema}"
+                );
+            }
+            assert!(!schema.contains("CDRG26___Tag_bar"), "{schema}");
+        }
     }
 
     /// Tool, property and `$defs` names that are not Cedar identifiers used to make generation
