@@ -753,7 +753,13 @@ fn a_scratch_that_only_takes_the_array_fast_path_keeps_its_traversal_stack() {
     let input = call(&format!(r#"{{"a": [{}]}}"#, items.join(",")));
     let mut scratch = ValidationScratch::default();
     for round in 0..3 {
+        reset(None);
         let typed = server.validate_input_with(&input, &mut scratch).unwrap();
+        assert_eq!(
+            REACHED.get(),
+            0,
+            "round {round}: the array fast path took the call"
+        );
         assert_eq!(
             scratch.work_vector_for_tests(),
             (1, 1),
