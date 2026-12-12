@@ -28,11 +28,12 @@ use crate::parser::json_value::LocatedString;
 //
 // `ServerDescription::validate_input_with` and `validate_output_with` validate the caller's parsed
 // `LocatedValue` tree in place: both phases read it directly, so no owned copy of the input is
-// made. The walk's lookup tables live in the caller's scratch, in one `Workspace`, and keep their
-// storage from call to call. A call starts and ends with every table empty: its keys are addresses
-// that mean nothing once it returns.
+// made. The walk's memo, union and cycle tables live in the caller's scratch, in one `Workspace`,
+// and keep their storage from call to call; what borrows the schema or the input stays in the call.
+// A call starts and ends with every table empty: its keys are addresses that mean nothing once it
+// returns.
 //
-// This walk lives in the same module as the ordinary walk and calls the same shared helpers the
+// This walk is a child of the ordinary walk's module and calls the same shared helpers the
 // ordinary walk's scratch instance called before, so the ordinary route compiles as it did.
 
 /// The members of a parsed object, by decoded name.

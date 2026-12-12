@@ -49,8 +49,8 @@ pub mod scratch_diagnostics {
 /// makes its empty containers available to the next validation. Each recycle replaces the
 /// inventory with the most recently returned tree's containers and removes capacity buckets
 /// absent from that tree. The outer bucket index keeps its capacity across calls. Once a
-/// validation has reached a tool's parameters, so do the traversal stack and the storage of
-/// the validator's lookup tables, empty between calls. Dropping the scratch releases its storage.
+/// validation has reached a tool's parameters, so do the traversal stack, the memo, union and
+/// cycle tables and two buffers, empty between calls. Dropping the scratch releases its storage.
 #[derive(Default)]
 pub struct ValidationScratch {
     vectors: Buckets<Vec<TypedValue>>,
@@ -58,8 +58,8 @@ pub struct ValidationScratch {
     // These boxes are the actual heap allocations returned by the API.
     #[expect(clippy::vec_box, reason = "Each entry owns a reusable returned box.")]
     boxes: Vec<Box<TypedValue>>,
-    // None, or the one workspace, made at first use: the validator's tables and the recycle
-    // traversal's stack.
+    // None, or the one workspace, made at first use: the general route's tables and buffers and
+    // the recycle traversal's stack.
     work: Vec<Workspace>,
 }
 
