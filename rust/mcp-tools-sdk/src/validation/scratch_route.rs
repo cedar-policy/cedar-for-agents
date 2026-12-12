@@ -244,7 +244,9 @@ impl Workspace {
     }
 }
 
-/// The scratch's workspace, made the first time it is needed.
+/// The scratch's workspace, made the first time it is needed. Only that first use builds one, out
+/// of line, so no frame holds a workspace (`harvest` calls this at every recycle), and this small
+/// function stays out of line too, so its callers' frames do not grow.
 #[inline(never)]
 #[expect(
     clippy::indexing_slicing,
@@ -252,10 +254,17 @@ impl Workspace {
 )]
 pub(crate) fn workspace(work: &mut Vec<Workspace>) -> &mut Workspace {
     if work.is_empty() {
-        work.reserve_exact(1);
-        work.push(Workspace::new());
+        make_workspace(work);
     }
     &mut work[0]
+}
+
+/// Build the scratch's one workspace, in storage reserved for exactly one.
+#[cold]
+#[inline(never)]
+fn make_workspace(work: &mut Vec<Workspace>) {
+    work.reserve_exact(1);
+    work.push(Workspace::new());
 }
 
 /// The scratch entry's input validation, after its tool lookup.
@@ -301,6 +310,9 @@ pub(crate) fn validate_output_scratch(
     Ok(TypedOutput { results })
 }
 
+// Inlined into each entry together with the walk's `parameters`, so that one frame, not three,
+// stays below the whole recursive walk.
+#[inline(always)]
 fn validate_parameters_scratch(
     types: &description::Parameters,
     vals: &HashMap<SmolStr, LocatedValue>,
@@ -403,6 +415,7 @@ impl<'s, 'v, 'w> ScratchWalk<'s, 'v, 'w> {
 
     /// Validate the arguments `vals` against `types`: phase 1 for every declared parameter in
     /// declared order, then the check for unexpected arguments in name order, then phase 2.
+    #[inline(always)]
     fn parameters(
         &mut self,
         types: &'s description::Parameters,
@@ -863,7 +876,7 @@ impl<'s, 'v, 'w> ScratchWalk<'s, 'v, 'w> {
             if first {
                 if let Some(member) = members.get(property.name.as_str()) {
                     let value = self.build(&property.prop_type, member)?;
-                    props.insert(property.name.clone(), value);
+                    put(&mut props, &property.name, value);
                 }
             }
         }
@@ -875,7 +888,7 @@ impl<'s, 'v, 'w> ScratchWalk<'s, 'v, 'w> {
                 }
                 let ty = additional.ok_or(Failure::Unexpected(name.as_str()))?;
                 let ty_val = self.build(ty, member)?;
-                additional_props.insert(name.to_smolstr(), ty_val);
+                put_located(&mut additional_props, name, ty_val);
             }
         }
         Ok(TypedValue::Object {
@@ -915,6 +928,19 @@ impl<'s, 'v, 'w> ScratchWalk<'s, 'v, 'w> {
         self.resolve(name)
             .ok_or_else(|| Failure::TypeName(name.clone()))
     }
+}
+
+/// Add a built member to its object's map, out of line, so the recursive frame that builds the
+/// members holds neither the key's copy nor the value the insert replaces.
+#[inline(never)]
+fn put(map: &mut HashMap<SmolStr, TypedValue>, name: &SmolStr, value: TypedValue) {
+    map.insert(name.clone(), value);
+}
+
+/// [`put`] for a member name as the input spells it.
+#[inline(never)]
+fn put_located(map: &mut HashMap<SmolStr, TypedValue>, name: &LocatedString, value: TypedValue) {
+    map.insert(name.to_smolstr(), value);
 }
 
 /// The smallest argument name that no parameter declares.
