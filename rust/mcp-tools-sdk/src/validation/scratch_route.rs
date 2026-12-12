@@ -472,7 +472,7 @@ impl<'s, 'v, 'w> ScratchWalk<'s, 'v, 'w> {
         val: &'v LocatedValue,
     ) -> Result<(), Failure<'v>> {
         #[cfg(test)]
-        scratch_tests::reached();
+        scratch_tests::reached(self.work);
         match node {
             PropertyType::Array { element_ty } => self.accepts_array(element_ty, val),
             PropertyType::Tuple { types } => self.accepts_tuple(types, val),
@@ -684,6 +684,8 @@ impl<'s, 'v, 'w> ScratchWalk<'s, 'v, 'w> {
     #[inline(never)]
     fn recall(&self, pair: Pair) -> Option<Result<(), Failure<'v>>> {
         let value = *self.work.memo.get(&pair)?;
+        #[cfg(test)]
+        scratch_tests::recalled(value);
         let Some(index) = value.checked_sub(1) else {
             return Some(Ok(()));
         };
@@ -722,6 +724,8 @@ impl<'s, 'v, 'w> ScratchWalk<'s, 'v, 'w> {
         node: &'s PropertyType,
         val: &'v LocatedValue,
     ) -> Result<TypedValue, Failure<'v>> {
+        #[cfg(test)]
+        scratch_tests::building(self.work);
         match node {
             PropertyType::Array { element_ty } => self.build_array(element_ty, val),
             PropertyType::Tuple { types } => self.build_tuple(types, val),
@@ -1062,4 +1066,4 @@ fn located_scalar_value(ty: &PropertyType, val: &LocatedValue) -> Option<TypedVa
 
 #[cfg(test)]
 #[path = "scratch_tests.rs"]
-mod scratch_tests;
+pub(crate) mod scratch_tests;

@@ -100,6 +100,8 @@ impl Session<'_> {
 
 impl Drop for Session<'_> {
     fn drop(&mut self) {
+        #[cfg(test)]
+        crate::validation::scratch_tests::leaving(self.scratch.work.first_mut());
         if let Some(work) = self.scratch.work.first_mut() {
             work.cleanup();
         }
@@ -223,6 +225,8 @@ impl ValidationScratch {
         if let Some(work) = self.work.first_mut() {
             work.cleanup();
         }
+        #[cfg(test)]
+        crate::validation::scratch_tests::entered(self.work.first());
         Session { scratch: self }
     }
 
@@ -436,6 +440,19 @@ impl Buffers for Pools<'_> {
     }
     fn prepare_root(&mut self, map: &mut Map, distinct: usize) {
         *map = self.map(distinct);
+    }
+}
+
+#[cfg(test)]
+impl ValidationScratch {
+    /// The workspace vector's length and capacity.
+    pub(crate) fn work_vector_for_tests(&self) -> (usize, usize) {
+        (self.work.len(), self.work.capacity())
+    }
+
+    /// The workspace, made if needed, to seed its tables in tests.
+    pub(crate) fn workspace_mut_for_tests(&mut self) -> &mut Workspace {
+        workspace(&mut self.work)
     }
 }
 

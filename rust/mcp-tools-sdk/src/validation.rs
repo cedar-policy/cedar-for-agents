@@ -1484,6 +1484,8 @@ fn is_ipaddr(str: &str) -> bool {
 }
 
 mod scratch_route;
+#[cfg(test)]
+pub(crate) use scratch_route::scratch_tests;
 pub(crate) use scratch_route::{
     validate_input_scratch, validate_output_scratch, workspace, Workspace,
 };
