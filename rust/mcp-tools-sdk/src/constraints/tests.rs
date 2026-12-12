@@ -531,6 +531,7 @@ fn recursive_equality() {
         "uniqueItems",
     );
     assert_passes(unique, "[[1, 2], [2, 1]]");
+    assert_violates(unique, "[1, 2, 1]", "uniqueItems");
     assert_passes(unique, r#"[1, "1", true]"#);
     assert_passes(unique, r#"[{"a": 1}, {"a": 2}]"#);
     assert_passes(unique, r#"[false, 0, null, "", [], {}]"#);
