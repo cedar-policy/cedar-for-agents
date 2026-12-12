@@ -36,8 +36,8 @@ use std::cmp::Ordering;
 // A call starts and ends with every table empty: its keys are addresses that mean nothing once it
 // returns.
 //
-// This walk is a child of the ordinary walk's module and calls the same shared helpers the
-// ordinary walk's scratch instance called before, so the ordinary route compiles as it did.
+// This walk is a child of the ordinary walk's module and calls the same shared helpers that the
+// ordinary walk's scratch instance called before.
 
 /// The members of a parsed object, by decoded name.
 type Members = linked_hash_map::LinkedHashMap<LocatedString, LocatedValue>;
