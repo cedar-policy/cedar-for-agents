@@ -421,7 +421,9 @@ const SCHEMA: &str = r##"{"type": "object", "properties": {
     "m": {"type": "object", "properties": {"z": {"type": "boolean"}}, "additionalProperties": {"type": "number"}},
     "s": {"anyOf": [{"type": "integer"}, {"type": "number"}, {"type": "string"}]},
     "d": {"type": "string", "format": "date"},
-    "w": {"anyOf": [{"$ref": "#/$defs/W1"}, {"$ref": "#/$defs/W2"}]}
+    "w": {"anyOf": [{"$ref": "#/$defs/W1"}, {"$ref": "#/$defs/W2"}]},
+    "c": {"type": "object", "properties": {"a": {"type": "integer"}, "b": {"type": "string"}},
+        "additionalProperties": false}
 }}"##;
 
 const ARGS: &[&str] = &[
@@ -447,6 +449,11 @@ const ARGS: &[&str] = &[
     r#"{"w": {"k1": "a"}}"#,
     r#"{"w": {"k2": 1}}"#,
     r#"{"w": null}"#,
+    // Two undeclared members: the first error names the smaller name, as decoded.
+    r#"{"c": {"zz": 1, "yy": 2, "a": 1}}"#,
+    r#"{"c": {"\u0079y": 2, "a\u0062": 1}}"#,
+    // An escaped string: a format failure reports the decoded text.
+    r#"{"d": "2024-02-3\u0030"}"#,
 ];
 
 #[test]
@@ -1074,4 +1081,225 @@ fn assert_clean(scratch: &ValidationScratch) {
     assert!(work.present.is_empty());
     assert!(work.order.is_empty());
     assert!(work.pending.is_empty());
+}
+
+// The scratch route repeats the ordinary walk's rules in its own methods, so these cases check the
+// scratch copies directly: results beside the ordinary route's, and the state that keeps a call cheap.
+mod scratch_copies {
+    use super::super::{workspace, ScratchWalk};
+    use super::{
+        call, reset, result, result_text, scratch_call, server, Entry, DEFS, LEAVING, MEMO_STORES,
+        SCHEMA,
+    };
+    use crate::data::ValidationScratch;
+    use crate::description::{
+        Parameters, Property, PropertyType, PropertyTypeDef, ServerDescription, ToolDescription,
+    };
+    use smol_str::SmolStr;
+    use std::collections::HashMap;
+
+    fn tool(
+        properties: Vec<Property>,
+        defs: HashMap<SmolStr, PropertyTypeDef>,
+    ) -> ServerDescription {
+        let parameters = Parameters::new(properties, defs);
+        ServerDescription::new(
+            std::iter::once(ToolDescription::new(
+                "t".into(),
+                parameters.clone(),
+                parameters,
+                HashMap::new(),
+                None,
+            )),
+            HashMap::new(),
+        )
+    }
+
+    /// The scratch entries, with a fresh and with a reused scratch, give the ordinary entries'
+    /// results on `args`, input and output.
+    fn same_as_ordinary(server: &ServerDescription, args: &str) {
+        let mut reused = ValidationScratch::default();
+        for entry in [Entry::Input, Entry::Output] {
+            let ordinary = match entry {
+                Entry::Input => result_text(
+                    server
+                        .validate_input(&call(args))
+                        .as_ref()
+                        .map(|t| t.get_args()),
+                ),
+                Entry::Output => result_text(
+                    server
+                        .validate_output("t", &result(args))
+                        .as_ref()
+                        .map(|t| t.get_results()),
+                ),
+            };
+            for round in 0..2 {
+                let mut fresh = ValidationScratch::default();
+                let cold = scratch_call(server, &mut fresh, entry, "t", args, |_| {});
+                let warm = scratch_call(server, &mut reused, entry, "t", args, |_| {});
+                assert_eq!(cold, ordinary, "{entry:?}, round {round}, fresh scratch");
+                assert_eq!(warm, ordinary, "{entry:?}, round {round}, reused scratch");
+            }
+        }
+    }
+
+    #[test]
+    fn an_object_property_declared_twice_gives_the_ordinary_result() {
+        // Only the first declaration of `x` checks the member.
+        let twice = PropertyType::Object {
+            properties: vec![
+                Property::new("x".into(), true, PropertyType::Integer, None),
+                Property::new("x".into(), false, PropertyType::String, None),
+            ],
+            additional_properties: None,
+        };
+        let server = tool(
+            vec![Property::new("p".into(), true, twice, None)],
+            HashMap::new(),
+        );
+        same_as_ordinary(&server, r#"{"p": {"x": 1}}"#);
+    }
+
+    #[test]
+    fn a_parameter_declared_twice_beside_an_undeclared_argument_gives_the_ordinary_result() {
+        let server = tool(
+            vec![
+                Property::new("a".into(), true, PropertyType::Integer, None),
+                Property::new("a".into(), false, PropertyType::Integer, None),
+            ],
+            HashMap::new(),
+        );
+        same_as_ordinary(&server, r#"{"a": 1, "z": 2}"#);
+    }
+
+    fn integer_definition() -> HashMap<SmolStr, PropertyTypeDef> {
+        HashMap::from([(
+            "I".into(),
+            PropertyTypeDef::new("I".into(), PropertyType::Integer, None),
+        )])
+    }
+
+    #[test]
+    fn phase_one_fills_the_reference_cache() {
+        let defs = integer_definition();
+        let name: SmolStr = "I".into();
+        let input = call(r#"{"p": 1}"#);
+        let val = input.args.get("p").unwrap();
+        let mut scratch = ValidationScratch::default();
+        let mut session = scratch.session();
+        let (pools, work) = session.parts();
+        let mut walk = ScratchWalk::boxed(&defs, pools, workspace(work));
+        assert!(walk.accepts_ref(&name, val).is_ok());
+        assert!(
+            walk.last_def.is_some(),
+            "phase 1 resolved the $ref without the cache"
+        );
+    }
+
+    #[test]
+    fn phase_two_fills_the_reference_cache() {
+        let defs = integer_definition();
+        let name: SmolStr = "I".into();
+        let mut scratch = ValidationScratch::default();
+        let mut session = scratch.session();
+        let (pools, work) = session.parts();
+        let mut walk = ScratchWalk::boxed(&defs, pools, workspace(work));
+        assert!(walk.resolve_for_build(&name).is_ok());
+        assert!(
+            walk.last_def.is_some(),
+            "phase 2 resolved the $ref without the cache"
+        );
+    }
+
+    #[test]
+    fn items_that_all_choose_the_first_arm_store_no_exception() {
+        let server = server(DEFS, SCHEMA, false);
+        let mut scratch = ValidationScratch::default();
+        reset(None);
+        let typed = server
+            .validate_input_with(
+                &call(r#"{"l": [{"k0": 1}, {"k0": 2}, {"k0": 3}]}"#),
+                &mut scratch,
+            )
+            .unwrap();
+        let at_exit = LEAVING.get().expect("the exit hook ran");
+        scratch.recycle(typed);
+        assert_eq!(
+            (at_exit.choices, at_exit.others),
+            (1, 0),
+            "one first choice and no exceptions"
+        );
+    }
+
+    fn object_definitions() -> HashMap<SmolStr, PropertyTypeDef> {
+        let o = PropertyType::Object {
+            properties: vec![Property::new(
+                "k0".into(),
+                true,
+                PropertyType::Integer,
+                None,
+            )],
+            additional_properties: None,
+        };
+        HashMap::from([("O".into(), PropertyTypeDef::new("O".into(), o, None))])
+    }
+
+    fn memo_stores(server: &ServerDescription, args: &str) -> u64 {
+        let mut scratch = ValidationScratch::default();
+        reset(None);
+        let typed = server
+            .validate_input_with(&call(args), &mut scratch)
+            .unwrap();
+        scratch.recycle(typed);
+        MEMO_STORES.get()
+    }
+
+    #[test]
+    fn a_ref_after_an_overlapping_union_is_not_remembered() {
+        // Parameters are checked in declared order: the union `u` first, then the `$ref` `r`,
+        // which no other path of the call reaches, so nothing needs remembering.
+        let union = PropertyType::Union {
+            types: vec![PropertyType::Integer, PropertyType::Number],
+        };
+        let server = tool(
+            vec![
+                Property::new("u".into(), true, union, None),
+                Property::new(
+                    "r".into(),
+                    true,
+                    PropertyType::Ref { name: "O".into() },
+                    None,
+                ),
+            ],
+            object_definitions(),
+        );
+        assert_eq!(
+            memo_stores(&server, r#"{"u": 1, "r": {"k0": 1}}"#),
+            0,
+            "the union's branching count leaked"
+        );
+    }
+
+    #[test]
+    fn a_ref_after_a_repeated_parameter_is_not_remembered() {
+        let server = tool(
+            vec![
+                Property::new("a".into(), true, PropertyType::Integer, None),
+                Property::new("a".into(), false, PropertyType::Integer, None),
+                Property::new(
+                    "r".into(),
+                    true,
+                    PropertyType::Ref { name: "O".into() },
+                    None,
+                ),
+            ],
+            object_definitions(),
+        );
+        assert_eq!(
+            memo_stores(&server, r#"{"a": 1, "r": {"k0": 1}}"#),
+            0,
+            "the repeated name's branching count leaked"
+        );
+    }
 }
