@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
-- `ServerDescription::validate_input_with` and `validate_output_with` accept a worker-owned `data::ValidationScratch`. Both return owned results. Calling `scratch.recycle(input)` or `scratch.recycle_output(output)` returns the result's containers for reuse. Scratch retains the most recently recycled tree's containers. Recycling drops unused capacity buckets. The traversal and indexing workspace keeps its high-water capacity until scratch is dropped.
+- `ServerDescription::validate_input_with` and `validate_output_with` accept a worker-owned `data::ValidationScratch`. Both return owned results. Calling `scratch.recycle(input)` or `scratch.recycle_output(output)` returns the result's containers for reuse. Scratch retains the most recently recycled tree's containers. Recycling drops unused capacity buckets. The traversal and indexing workspace, which also holds the validator's lookup tables, is made by the first validation that reaches a tool's parameters and keeps its high-water capacity until scratch is dropped.
 
 ### Changed
 - Breaking: `ValidationError` has a new variant, `RecursiveReference`, for a call that reaches a `$ref` cycle consuming no part of the value (see Fixed). `RecursiveReferenceError::name()` gives the definition's name. The definitions involved still load; only a call that reaches the cycle fails. Exhaustive matches on `ValidationError` must handle the new variant.
