@@ -723,6 +723,44 @@ fn the_scratch_stays_four_vector_handles_and_makes_one_workspace_at_first_use() 
     }
 }
 
+#[test]
+fn a_recycle_into_a_scratch_that_never_validated_makes_no_workspace() {
+    let server = server(DEFS, SCHEMA, false);
+    let mut other = ValidationScratch::default();
+    let typed = server
+        .validate_input_with(&call(r#"{"u": {"k0": 1}}"#), &mut other)
+        .unwrap();
+    let mut scratch = ValidationScratch::default();
+    scratch.recycle(typed);
+    assert_eq!(
+        scratch.work_vector_for_tests(),
+        (0, 0),
+        "a recycle walks with its own stack and builds no workspace"
+    );
+}
+
+#[test]
+fn a_scratch_that_only_takes_the_array_fast_path_keeps_its_traversal_stack() {
+    let server = fast_server();
+    let items: Vec<String> = (0..100).map(|i| i.to_string()).collect();
+    let input = call(&format!(r#"{{"a": [{}]}}"#, items.join(",")));
+    let mut scratch = ValidationScratch::default();
+    for round in 0..3 {
+        let typed = server.validate_input_with(&input, &mut scratch).unwrap();
+        assert_eq!(
+            scratch.work_vector_for_tests(),
+            (1, 1),
+            "round {round}: the fast path makes the one workspace"
+        );
+        scratch.recycle(typed);
+        let kept = scratch.workspace_for_tests().unwrap().pending.capacity();
+        assert!(
+            kept >= items.len(),
+            "round {round}: {kept} slots of traversal stack kept"
+        );
+    }
+}
+
 // Bounded clearing, on one logged table with keys placed by their hash: the 64-key log, the
 // removal budget, a high-water mark that lowers it, and recovery of an entry the log missed.
 

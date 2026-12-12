@@ -48,9 +48,9 @@ pub mod scratch_diagnostics {
 /// A call can keep its result for as long as it wants. Returning a result to this scratch
 /// makes its empty containers available to the next validation. Each recycle replaces the
 /// inventory with the most recently returned tree's containers and removes capacity buckets
-/// absent from that tree. The traversal stack and outer bucket index retain their capacity
-/// across calls. The scratch also keeps the storage of the validator's lookup tables, which
-/// are empty between calls. Dropping the scratch releases all of its storage.
+/// absent from that tree. The outer bucket index keeps its capacity across calls. Once a
+/// validation has reached a tool's parameters, so do the traversal stack and the storage of
+/// the validator's lookup tables, empty between calls. Dropping the scratch releases its storage.
 #[derive(Default)]
 pub struct ValidationScratch {
     vectors: Buckets<Vec<TypedValue>>,
@@ -256,9 +256,9 @@ impl ValidationScratch {
         vectors.clear();
         maps.clear();
         boxes.clear();
-        // A scratch that has validated nothing has no workspace yet; its first validation makes
-        // one. Until then a recycle walks with a stack of its own, so that no recycle can build a
-        // workspace in its frame.
+        // A scratch with no validation that reached a tool's parameters has no workspace yet; the
+        // first such validation makes one. Until then a recycle walks with a stack of its own, so
+        // that no recycle can build a workspace in its frame.
         let mut unkept = Vec::new();
         let pending = match work.first_mut() {
             Some(kept) => kept.pending(),

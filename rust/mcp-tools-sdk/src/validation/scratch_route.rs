@@ -411,9 +411,10 @@ impl Workspace {
     }
 }
 
-/// The scratch's workspace, made the first time it is needed. Only that first use builds one, out
-/// of line, so no frame holds a workspace (`harvest` calls this at every recycle), and this small
-/// function stays out of line too, so its callers' frames do not grow.
+/// The scratch's workspace, made the first time a validation reaches a tool's parameters, on
+/// either route. Only that first use builds one, out of line, so no frame holds a workspace (a
+/// recycle never calls this), and this small function stays out of line too, so its callers'
+/// frames do not grow.
 #[inline(never)]
 #[expect(
     clippy::indexing_slicing,
@@ -514,12 +515,15 @@ fn validate_parameters_scratch(
 ) -> Result<HashMap<SmolStr, TypedValue>, ValidationError> {
     let type_defs = definitions_for_call(&mut caller_defs, tool_defs, &types.type_defs.type_defs);
     let (mut pools, work) = session.parts();
+    // Both routes make the workspace at first use, so that a recycle keeps its traversal stack even
+    // when every validation took the array fast path.
+    let work = workspace(work);
     if let Some(result) = borrowed::try_array(types, vals, type_defs, &mut pools) {
         return result;
     }
     // The walk's own state is on the heap, out of line, so this frame, which stays below the whole
     // recursive walk, holds only a pointer to it.
-    let mut walk = ScratchWalk::boxed(type_defs, pools, workspace(work));
+    let mut walk = ScratchWalk::boxed(type_defs, pools, work);
     walk.parameters(types, vals).map_err(Refusal::into_error)
 }
 
