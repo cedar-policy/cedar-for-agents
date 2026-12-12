@@ -721,10 +721,10 @@ impl Constraints {
             && !self.unique_items
             && self.const_value.is_none()
     }
-
     /// The first keyword, in the order listed in the module documentation, that `val` violates.
     /// A keyword applies only to values of its JSON type; `const` applies to every value.
     /// Equality keys come from the call's cache.
+    #[inline(never)]
     pub(crate) fn violation<'v>(
         &self,
         val: &'v Value,
