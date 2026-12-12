@@ -359,11 +359,11 @@ impl ServerDescription {
         input: &Input,
         scratch: &mut data::ValidationScratch,
     ) -> Result<data::TypedInput, ValidationError> {
-        let tool = self
-            .tools
-            .get(input.name())
-            .ok_or_else(|| ValidationError::tool_not_found(input.name().into()))?;
-        validate_input(tool, input, self.type_defs.type_defs.clone(), scratch)
+        let mut session = scratch.session();
+        let found = self.tools.get(input.name());
+        let tool = found.ok_or_else(|| ValidationError::tool_not_found(input.name().into()))?;
+        let defs = self.type_defs.type_defs.clone();
+        crate::validation::validate_input_scratch(tool, input, defs, &mut session)
     }
 
     /// Validate the `Input` against the corresponding tool within this `ServerDescription`
@@ -382,11 +382,11 @@ impl ServerDescription {
         output: &Output,
         scratch: &mut data::ValidationScratch,
     ) -> Result<data::TypedOutput, ValidationError> {
-        let tool = self
-            .tools
-            .get(tool_name)
-            .ok_or_else(|| ValidationError::tool_not_found(tool_name.into()))?;
-        validate_output(tool, output, self.type_defs.type_defs.clone(), scratch)
+        let mut session = scratch.session();
+        let found = self.tools.get(tool_name);
+        let tool = found.ok_or_else(|| ValidationError::tool_not_found(tool_name.into()))?;
+        let defs = self.type_defs.type_defs.clone();
+        crate::validation::validate_output_scratch(tool, output, defs, &mut session)
     }
 
     /// Validate the `Output` against the corresponding tool within this `ServerDescription`

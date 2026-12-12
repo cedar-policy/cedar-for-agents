@@ -261,6 +261,7 @@ struct Instances<'v> {
 
 impl<'v> Instances<'v> {
     /// The members of `map`, sorted by name once per call.
+    #[inline(never)]
     fn members(&mut self, map: &'v HashMap<SmolStr, Value>) -> SortedMembers<'v> {
         Rc::clone(self.members.entry(ptr::from_ref(map)).or_insert_with(|| {
             let mut members: Vec<_> = map.iter().collect();
@@ -269,7 +270,6 @@ impl<'v> Instances<'v> {
         }))
     }
 }
-
 /// The declared names of one object schema node.
 #[derive(Debug)]
 struct Declared<'s> {
@@ -1482,6 +1482,11 @@ fn is_duration(str: &str) -> bool {
 fn is_ipaddr(str: &str) -> bool {
     str.parse::<std::net::IpAddr>().is_ok() || str.parse::<ipnet::IpNet>().is_ok()
 }
+
+mod scratch_route;
+pub(crate) use scratch_route::{
+    validate_input_scratch, validate_output_scratch, workspace, Workspace,
+};
 
 #[cfg(test)]
 mod test {

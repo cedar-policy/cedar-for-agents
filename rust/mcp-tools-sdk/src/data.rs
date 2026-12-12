@@ -426,6 +426,13 @@ impl TypedOutput {
     }
 }
 
+impl Number {
+    /// The number written as `lexeme` in the input.
+    pub(crate) fn from_lexeme(lexeme: &str) -> Self {
+        Self(SmolStr::from(lexeme))
+    }
+}
+
 #[cfg(test)]
 mod test {
     use crate::parser::json_parser;
