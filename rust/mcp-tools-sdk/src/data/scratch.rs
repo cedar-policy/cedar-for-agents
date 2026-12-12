@@ -15,7 +15,7 @@
  */
 
 use super::{TypedInput, TypedOutput, TypedValue};
-use crate::validation::{workspace, Workspace};
+use crate::validation::Workspace;
 use smol_str::SmolStr;
 use std::cmp::Reverse;
 use std::collections::HashMap;
@@ -256,7 +256,14 @@ impl ValidationScratch {
         vectors.clear();
         maps.clear();
         boxes.clear();
-        let pending = workspace(work).pending();
+        // A scratch that has validated nothing has no workspace yet; its first validation makes
+        // one. Until then a recycle walks with a stack of its own, so that no recycle can build a
+        // workspace in its frame.
+        let mut unkept = Vec::new();
+        let pending = match work.first_mut() {
+            Some(kept) => kept.pending(),
+            None => &mut unkept,
+        };
         drain_map(pending, maps, root);
         let mut leaves = 0;
         while let Some(value) = pending.pop() {
@@ -452,7 +459,7 @@ impl ValidationScratch {
 
     /// The workspace, made if needed, to seed its tables in tests.
     pub(crate) fn workspace_mut_for_tests(&mut self) -> &mut Workspace {
-        workspace(&mut self.work)
+        crate::validation::workspace(&mut self.work)
     }
 }
 
