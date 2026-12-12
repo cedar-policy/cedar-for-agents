@@ -438,11 +438,11 @@ impl ServerDescription {
         input: &Input,
         scratch: &mut data::ValidationScratch,
     ) -> Result<data::TypedInput, ValidationError> {
-        let mut session = scratch.session();
-        let found = self.tools.get(input.name());
-        let tool = found.ok_or_else(|| ValidationError::tool_not_found(input.name().into()))?;
-        let defs = self.type_defs.type_defs.clone();
-        crate::validation::validate_input_scratch(tool, input, defs, &mut session)
+        // The session, the tool lookup and the walk's entry share one frame of the scratch route,
+        // below the walk; this method only forwards to it.
+        let tools = &self.tools;
+        let defs = &self.type_defs.type_defs;
+        crate::validation::validate_input_scratch(tools, defs, input, scratch)
     }
 
     /// Validate the `Input` against the corresponding tool within this `ServerDescription`
@@ -461,11 +461,11 @@ impl ServerDescription {
         output: &Output,
         scratch: &mut data::ValidationScratch,
     ) -> Result<data::TypedOutput, ValidationError> {
-        let mut session = scratch.session();
-        let found = self.tools.get(tool_name);
-        let tool = found.ok_or_else(|| ValidationError::tool_not_found(tool_name.into()))?;
-        let defs = self.type_defs.type_defs.clone();
-        crate::validation::validate_output_scratch(tool, output, defs, &mut session)
+        // The session, the tool lookup and the walk's entry share one frame of the scratch route,
+        // below the walk; this method only forwards to it.
+        let tools = &self.tools;
+        let defs = &self.type_defs.type_defs;
+        crate::validation::validate_output_scratch(tools, defs, tool_name, output, scratch)
     }
 
     /// Validate the `Output` against the corresponding tool within this `ServerDescription`

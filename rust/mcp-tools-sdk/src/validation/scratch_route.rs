@@ -21,6 +21,7 @@ use super::*;
 use crate::constraints::{ExactNumber, NumberError, ValueKey};
 use crate::data::scratch::{Pools, Session};
 use crate::data::Number;
+use crate::data::ValidationScratch;
 use crate::parser::json_value::LocatedString;
 use std::cmp::Ordering;
 
@@ -410,7 +411,9 @@ impl Workspace {
     }
 }
 
-/// The scratch's workspace, made the first time it is needed.
+/// The scratch's workspace, made the first time it is needed. Only that first use builds one, out
+/// of line, so no frame holds a workspace (`harvest` calls this at every recycle), and this small
+/// function stays out of line too, so its callers' frames do not grow.
 #[inline(never)]
 #[expect(
     clippy::indexing_slicing,
@@ -418,31 +421,43 @@ impl Workspace {
 )]
 pub(crate) fn workspace(work: &mut Vec<Workspace>) -> &mut Workspace {
     if work.is_empty() {
-        work.reserve_exact(1);
-        work.push(Workspace::new());
+        make_workspace(work);
     }
     &mut work[0]
 }
 
-/// The scratch entry's input validation, after its tool lookup.
+/// Build the scratch's one workspace, in storage reserved for exactly one.
+#[cold]
+#[inline(never)]
+fn make_workspace(work: &mut Vec<Workspace>) {
+    work.reserve_exact(1);
+    work.push(Workspace::new());
+}
+
+/// The tools of a server, by name.
+type Tools = HashMap<SmolStr, ToolDescription>;
+
+/// The scratch entry's input validation: its session, its tool lookup and the walk's entry, in one
+/// frame below the walk.
 pub(crate) fn validate_input_scratch(
-    tool: &ToolDescription,
+    tools: &Tools,
+    server_defs: &TypeDefs,
     input: &Input,
-    caller_defs: TypeDefs,
-    session: &mut Session<'_>,
+    scratch: &mut ValidationScratch,
 ) -> Result<TypedInput, ValidationError> {
+    let mut session = scratch.session();
+    let tool = tools
+        .get(input.name())
+        .ok_or_else(|| tool_not_found(input.name()))?;
     if tool.name() != input.name() {
-        return Err(ValidationError::mismatched_names(
-            tool.name().to_smolstr(),
-            input.name().to_smolstr(),
-        ));
+        return Err(mismatched_names(tool, input));
     }
     let args = validate_parameters_scratch(
         &tool.inputs,
         &input.args,
         &tool.type_defs.type_defs,
-        caller_defs,
-        session,
+        server_defs.clone(),
+        &mut session,
     )?;
     Ok(TypedInput {
         name: input.name.clone(),
@@ -450,23 +465,46 @@ pub(crate) fn validate_input_scratch(
     })
 }
 
-/// The scratch entry's output validation, after its tool lookup.
+/// The error for an input to another tool, out of line, so the entry frame below the whole walk
+/// does not hold it.
+#[cold]
+#[inline(never)]
+fn mismatched_names(tool: &ToolDescription, input: &Input) -> ValidationError {
+    ValidationError::mismatched_names(tool.name().to_smolstr(), input.name().to_smolstr())
+}
+
+/// The error for a tool the server does not have, out of line.
+#[cold]
+#[inline(never)]
+fn tool_not_found(name: &str) -> ValidationError {
+    ValidationError::tool_not_found(name.into())
+}
+
+/// The scratch entry's output validation, in one frame below the walk as the input's.
 pub(crate) fn validate_output_scratch(
-    tool: &ToolDescription,
+    tools: &Tools,
+    server_defs: &TypeDefs,
+    tool_name: &str,
     output: &Output,
-    caller_defs: TypeDefs,
-    session: &mut Session<'_>,
+    scratch: &mut ValidationScratch,
 ) -> Result<TypedOutput, ValidationError> {
+    let mut session = scratch.session();
+    let tool = tools
+        .get(tool_name)
+        .ok_or_else(|| tool_not_found(tool_name))?;
     let results = validate_parameters_scratch(
         &tool.outputs,
         &output.results,
         &tool.type_defs.type_defs,
-        caller_defs,
-        session,
+        server_defs.clone(),
+        &mut session,
     )?;
     Ok(TypedOutput { results })
 }
 
+// Inlined into each entry together with the walk's `parameters`, so that one frame, not three,
+// stays below the whole recursive walk.
+#[inline(always)]
 fn validate_parameters_scratch(
     types: &description::Parameters,
     vals: &HashMap<SmolStr, LocatedValue>,
@@ -520,6 +558,8 @@ impl<'s, 'v, 'w> ScratchWalk<'s, 'v, 'w> {
         })
     }
 
+    // Out of line, so the recursive `$ref` frame does not hold the name's lookup.
+    #[inline(never)]
     fn resolve(&mut self, name: &'s SmolStr) -> Option<&'s description::PropertyTypeDef> {
         if let Some((last, def)) = self.last_def {
             if ptr::eq(name, last) {
@@ -572,6 +612,7 @@ impl<'s, 'v, 'w> ScratchWalk<'s, 'v, 'w> {
 
     /// Validate the arguments `vals` against `types`: phase 1 for every declared parameter in
     /// declared order, then the check for unexpected arguments in name order, then phase 2.
+    #[inline(always)]
     fn parameters(
         &mut self,
         types: &'s description::Parameters,
@@ -650,7 +691,7 @@ impl<'s, 'v, 'w> ScratchWalk<'s, 'v, 'w> {
                 additional,
             } => self.accepts_object(properties, additional.as_deref(), val),
             CheckedType::Ref { name } => self.accepts_ref(name, val),
-            _ => accepts_located_scalar(node, val).map_err(Refusal::Failure),
+            _ => accepts_located_scalar(node, val),
         }
     }
 
@@ -1062,7 +1103,7 @@ impl<'s, 'v, 'w> ScratchWalk<'s, 'v, 'w> {
             if first {
                 if let Some(member) = members.get(property.name.as_str()) {
                     let value = self.build(&property.ty, member)?;
-                    props.insert(property.name.clone(), value);
+                    put(&mut props, &property.name, value);
                 }
             }
         }
@@ -1074,7 +1115,7 @@ impl<'s, 'v, 'w> ScratchWalk<'s, 'v, 'w> {
                 }
                 let ty = additional.ok_or(Failure::Unexpected(name.as_str()))?;
                 let ty_val = self.build(ty, member)?;
-                additional_props.insert(name.to_smolstr(), ty_val);
+                put_located(&mut additional_props, name, ty_val);
             }
         }
         Ok(TypedValue::Object {
@@ -1116,6 +1157,19 @@ impl<'s, 'v, 'w> ScratchWalk<'s, 'v, 'w> {
     }
 }
 
+/// Add a built member to its object's map, out of line, so the recursive frame that builds the
+/// members holds neither the key's copy nor the value the insert replaces.
+#[inline(never)]
+fn put(map: &mut HashMap<SmolStr, TypedValue>, name: &SmolStr, value: TypedValue) {
+    map.insert(name.clone(), value);
+}
+
+/// [`put`] for a member name as the input spells it.
+#[inline(never)]
+fn put_located(map: &mut HashMap<SmolStr, TypedValue>, name: &LocatedString, value: TypedValue) {
+    map.insert(name.to_smolstr(), value);
+}
+
 /// The smallest argument name that no parameter declares.
 #[inline(never)]
 fn first_unexpected<'v>(
@@ -1138,6 +1192,10 @@ fn original_name<'v>(members: &'v Members, name: &str) -> &'v str {
         .unwrap_or_default()
 }
 
+/// The one declared property and the one member, when the object node declares one property and
+/// the value has one member of that name. Out of line, so the object frames on the recursive
+/// paths do not hold the member iterator.
+#[inline(never)]
 fn sole_declared_located_member<'s, 'v>(
     properties: &'s [CheckedProperty],
     members: &'v Members,
@@ -1185,8 +1243,9 @@ fn located_kind_match(
 
 /// Phase 1 for the cases with no child schema. The plain kinds are tested on the parsed value.
 /// The string formats and enums use the ordinary route's rules, on an owned copy of the string
-/// that shares its text, and the failure is then pointed back at the input's text.
-fn accepts_located_scalar<'v>(ty: &CheckedType, val: &'v LocatedValue) -> Result<(), Failure<'v>> {
+/// that shares its text, and the failure is then pointed back at the input's text. It returns the
+/// walk's own refusal, so the dispatcher can tail-call it.
+fn accepts_located_scalar<'v>(ty: &CheckedType, val: &'v LocatedValue) -> Result<(), Refusal<'v>> {
     match ty {
         CheckedType::Unknown => Ok(()),
         CheckedType::Bool if val.is_bool() => Ok(()),
@@ -1197,7 +1256,7 @@ fn accepts_located_scalar<'v>(ty: &CheckedType, val: &'v LocatedValue) -> Result
             let lexeme = val.get_numeric_str().ok_or(Failure::Type)?;
             match lexeme.parse::<i64>() {
                 Ok(_) => Ok(()),
-                Err(_) => Err(Failure::Integer(lexeme)),
+                Err(_) => Err(Failure::Integer(lexeme).into()),
             }
         }
         CheckedType::Float => {
@@ -1205,7 +1264,7 @@ fn accepts_located_scalar<'v>(ty: &CheckedType, val: &'v LocatedValue) -> Result
             if lexeme.parse::<f64>().is_ok_and(f64::is_finite) {
                 Ok(())
             } else {
-                Err(Failure::Float(lexeme))
+                Err(Failure::Float(lexeme).into())
             }
         }
         CheckedType::Decimal
@@ -1214,19 +1273,21 @@ fn accepts_located_scalar<'v>(ty: &CheckedType, val: &'v LocatedValue) -> Result
         | CheckedType::IpAddr
         | CheckedType::Enum { .. } => {
             let (Some(decoded), Some(text)) = (val.get_decoded(), val.get_str()) else {
-                return Err(Failure::Type);
+                return Err(Failure::Type.into());
             };
             let copy = Value::String(decoded.clone());
-            accepts_scalar(ty, &copy).map_err(|failure| match failure {
-                Failure::Decimal(_) => Failure::Decimal(text),
-                Failure::Datetime(_) => Failure::Datetime(text),
-                Failure::Duration(_) => Failure::Duration(text),
-                Failure::IpAddr(_) => Failure::IpAddr(text),
-                Failure::EnumVariant(_) => Failure::EnumVariant(text),
-                _ => Failure::Type,
+            accepts_scalar(ty, &copy).map_err(|failure| {
+                Refusal::Failure(match failure {
+                    Failure::Decimal(_) => Failure::Decimal(text),
+                    Failure::Datetime(_) => Failure::Datetime(text),
+                    Failure::Duration(_) => Failure::Duration(text),
+                    Failure::IpAddr(_) => Failure::IpAddr(text),
+                    Failure::EnumVariant(_) => Failure::EnumVariant(text),
+                    _ => Failure::Type,
+                })
             })
         }
-        _ => Err(Failure::Type),
+        _ => Err(Failure::Type.into()),
     }
 }
 
