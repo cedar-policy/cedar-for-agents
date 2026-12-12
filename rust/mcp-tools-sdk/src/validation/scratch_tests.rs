@@ -567,10 +567,73 @@ const CONSTRAINED_ARGS: &[&str] = &[
     r#"{"big": ["0123456789012345678901234567890123456789", {"k": "0123456789012345678901234567890123456789"}, 1.5e7]}"#,
 ];
 
+/// A value keyword given a value of another JSON type is ignored on both routes: every row of
+/// `constraints::tests::keywords_ignore_values_of_other_json_types`.
+const WRONG_TYPE_SCHEMA: &str = r##"{"type": "object", "properties": {
+    "min": {"minimum": 5},
+    "max": {"maximum": -5},
+    "xmin": {"exclusiveMinimum": 5},
+    "xmax": {"exclusiveMaximum": -5},
+    "minl": {"minLength": 5},
+    "maxl": {"maxLength": 0},
+    "mini": {"minItems": 5},
+    "maxi": {"maxItems": 0},
+    "uniq": {"uniqueItems": true}
+}}"##;
+
+const WRONG_TYPE_ARGS: &[&str] = &[
+    r#"{"min": "x"}"#,
+    r#"{"min": true}"#,
+    r#"{"min": null}"#,
+    r#"{"min": []}"#,
+    r#"{"min": {}}"#,
+    r#"{"max": "x"}"#,
+    r#"{"max": true}"#,
+    r#"{"max": null}"#,
+    r#"{"max": []}"#,
+    r#"{"max": {}}"#,
+    r#"{"xmin": "x"}"#,
+    r#"{"xmin": false}"#,
+    r#"{"xmin": null}"#,
+    r#"{"xmin": [1]}"#,
+    r#"{"xmin": {"a": 1}}"#,
+    r#"{"xmax": "x"}"#,
+    r#"{"xmax": false}"#,
+    r#"{"xmax": null}"#,
+    r#"{"xmax": [1]}"#,
+    r#"{"xmax": {"a": 1}}"#,
+    r#"{"minl": 1}"#,
+    r#"{"minl": true}"#,
+    r#"{"minl": null}"#,
+    r#"{"minl": []}"#,
+    r#"{"minl": {}}"#,
+    r#"{"maxl": 12345}"#,
+    r#"{"maxl": true}"#,
+    r#"{"maxl": null}"#,
+    r#"{"maxl": [1, 2]}"#,
+    r#"{"maxl": {"a": "bb"}}"#,
+    r#"{"mini": 1}"#,
+    r#"{"mini": "x"}"#,
+    r#"{"mini": true}"#,
+    r#"{"mini": null}"#,
+    r#"{"mini": {}}"#,
+    r#"{"maxi": 1}"#,
+    r#"{"maxi": "x"}"#,
+    r#"{"maxi": true}"#,
+    r#"{"maxi": null}"#,
+    r#"{"maxi": {"a": 1}}"#,
+    r#"{"uniq": 1}"#,
+    r#"{"uniq": "xx"}"#,
+    r#"{"uniq": true}"#,
+    r#"{"uniq": null}"#,
+    r#"{"uniq": {"a": 1, "b": 1}}"#,
+];
+
 /// Each set of definitions, its schema and its arguments.
 const FIXTURES: &[(&str, &str, &[&str])] = &[
     (DEFS, SCHEMA, ARGS),
     (CONSTRAINED_DEFS, CONSTRAINED_SCHEMA, CONSTRAINED_ARGS),
+    ("{}", WRONG_TYPE_SCHEMA, WRONG_TYPE_ARGS),
 ];
 
 #[test]
