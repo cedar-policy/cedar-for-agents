@@ -16,10 +16,13 @@
 
 //! Tests of the general scratch route against the ordinary route, and of its tables' cleanup.
 
+use super::{AddrBuild, DefId, Logged, NodeId, SiteId, Slot, Workspace};
 use crate::data::{Input, Output, TypedValue, ValidationScratch, Value};
 use crate::description::ServerDescription;
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::fmt::Write;
+use std::hash::BuildHasher;
 
 /// What a logged table's cleanups did, counted in test builds.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -51,18 +54,130 @@ impl LoggedStats {
 thread_local! {
     static REACHED: Cell<u64> = const { Cell::new(0) };
     static PANIC_AT: Cell<Option<u64>> = const { Cell::new(None) };
+    static BUILT: Cell<u64> = const { Cell::new(0) };
+    static PANIC_AT_BUILD: Cell<Option<u64>> = const { Cell::new(None) };
     static MEMO_STORES: Cell<u64> = const { Cell::new(0) };
+    static SUCCESS_HITS: Cell<u64> = const { Cell::new(0) };
+    static FAILURE_HITS: Cell<u64> = const { Cell::new(0) };
+    static INJECTED: Cell<Option<Live>> = const { Cell::new(None) };
+    static ENTERED: Cell<Option<Live>> = const { Cell::new(None) };
+    static LEAVING: Cell<Option<Live>> = const { Cell::new(None) };
+    static SEED_AT_EXIT: Cell<bool> = const { Cell::new(false) };
 }
 
 /// The payload of the one-shot test panic.
 pub(super) const MARKER: &str = "scratch walk test panic";
 
-/// Count a phase 1 visit, and raise the one-shot test panic when it is due.
-pub(super) fn reached() {
+/// What a workspace holds for the current call: live entries, logged keys and overflow flags.
+/// Retained storage and the counters `C`, `H` and `E` are not part of it.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Live {
+    pending: usize,
+    memo: usize,
+    slots: usize,
+    choices: usize,
+    others: usize,
+    kinds: usize,
+    in_progress: usize,
+    present: usize,
+    order: usize,
+    logged: [usize; 4],
+    overflow: [bool; 4],
+}
+
+fn live(work: &Workspace) -> Live {
+    Live {
+        pending: work.pending.len(),
+        memo: work.memo.map.len(),
+        slots: work.slots.len(),
+        choices: work.choices.map.len(),
+        others: work.others.map.len(),
+        kinds: work.kinds.map.len(),
+        in_progress: work.in_progress.len(),
+        present: work.present.len(),
+        order: work.order.len(),
+        logged: [
+            work.memo.logged,
+            work.choices.logged,
+            work.others.logged,
+            work.kinds.logged,
+        ],
+        overflow: [
+            work.memo.overflow,
+            work.choices.overflow,
+            work.others.overflow,
+            work.kinds.overflow,
+        ],
+    }
+}
+
+/// The capacity of every store's storage.
+fn backing(work: &Workspace) -> [usize; 9] {
+    [
+        work.pending.capacity(),
+        work.memo.map.capacity(),
+        work.slots.capacity(),
+        work.choices.map.capacity(),
+        work.others.map.capacity(),
+        work.kinds.map.capacity(),
+        work.in_progress.capacity(),
+        work.present.capacity(),
+        work.order.capacity(),
+    ]
+}
+
+/// Put one inert entry in every store, as its own bookkeeping would: keys at addresses no real
+/// node or definition can have, logged where the store logs, and every overflow flag set.
+pub(crate) fn seed(work: &mut Workspace) {
+    work.pending.push(TypedValue::Null);
+    work.memo.insert((DefId(1), NodeId(1)), 1);
+    work.slots.push(Slot::Missing("seeded".into()));
+    work.choices.insert(SiteId(1), 1);
+    work.others.insert((SiteId(1), NodeId(1)), 1);
+    work.kinds.insert(SiteId(1), None);
+    work.in_progress.insert((DefId(1), NodeId(1)));
+    work.present.push(usize::MAX);
+    work.order.push("seeded".into());
+    work.memo.overflow = true;
+    work.choices.overflow = true;
+    work.others.overflow = true;
+    work.kinds.overflow = true;
+}
+
+/// Install, once for the whole test process, a panic hook that is silent for the test panic and
+/// passes every other panic to the hook that was there before, so other tests' failures still
+/// print while tests run in parallel.
+fn quiet_test_panics() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            if info.payload().downcast_ref::<&str>() != Some(&MARKER) {
+                previous(info);
+            }
+        }));
+    });
+}
+
+/// Count a phase 1 visit, and raise the one-shot test panic when it is due, after noting what the
+/// workspace held at that moment.
+pub(super) fn reached(work: &Workspace) {
     let count = REACHED.get() + 1;
     REACHED.set(count);
     if PANIC_AT.get() == Some(count) {
         PANIC_AT.set(None);
+        INJECTED.set(Some(live(work)));
+        std::panic::panic_any(MARKER);
+    }
+}
+
+/// Count a phase 2 visit, and raise the one-shot test panic when it is due.
+pub(super) fn building(work: &Workspace) {
+    let count = BUILT.get() + 1;
+    BUILT.set(count);
+    if PANIC_AT_BUILD.get() == Some(count) {
+        PANIC_AT_BUILD.set(None);
+        INJECTED.set(Some(live(work)));
         std::panic::panic_any(MARKER);
     }
 }
@@ -71,11 +186,53 @@ pub(super) fn stored_memo() {
     MEMO_STORES.set(MEMO_STORES.get() + 1);
 }
 
+/// A memo hit, with its stored value: 0 for a success, else the one-based failure slot.
+pub(super) fn recalled(value: usize) {
+    if value == 0 {
+        SUCCESS_HITS.set(SUCCESS_HITS.get() + 1);
+    } else {
+        FAILURE_HITS.set(FAILURE_HITS.get() + 1);
+    }
+}
+
+/// A public scratch validation has just emptied its workspace, before its tool lookup.
+pub(crate) fn entered(work: Option<&Workspace>) {
+    ENTERED.set(Some(work.map(live).unwrap_or_default()));
+}
+
+/// A public scratch validation is about to empty its workspace on its way out. Notes what the
+/// workspace holds, and seeds it once when a test asks, so that the exit's own cleanup is tested
+/// on routes that leave the tables empty.
+pub(crate) fn leaving(work: Option<&mut Workspace>) {
+    let Some(work) = work else {
+        LEAVING.set(Some(Live::default()));
+        return;
+    };
+    LEAVING.set(Some(live(work)));
+    if SEED_AT_EXIT.replace(false) {
+        seed(work);
+    }
+}
+
 /// Start counting visits and memo stores again, with the test panic at visit `panic_at`.
 fn reset(panic_at: Option<u64>) {
     REACHED.set(0);
+    BUILT.set(0);
     MEMO_STORES.set(0);
+    SUCCESS_HITS.set(0);
+    FAILURE_HITS.set(0);
     PANIC_AT.set(panic_at);
+    PANIC_AT_BUILD.set(None);
+    INJECTED.set(None);
+    ENTERED.set(None);
+    LEAVING.set(None);
+    SEED_AT_EXIT.set(false);
+}
+
+/// As [`reset`], with the test panic at the `panic_at`th phase 2 visit.
+fn reset_build(panic_at: Option<u64>) {
+    reset(None);
+    PANIC_AT_BUILD.set(panic_at);
 }
 
 /// A typed value as text, with map entries in name order.
@@ -250,7 +407,9 @@ const DEFS: &str = r##"{
     "P": {"type": "object", "properties": {"k1": {"type": "string"}}, "required": ["k1"]},
     "N": {"type": "object", "properties": {"a": {"$ref": "#/$defs/N"}, "n": {"type": "number"}}},
     "T": {"anyOf": [{"$ref": "#/$defs/T"}, {"type": "integer"}]},
-    "L": {"type": "array", "items": {"anyOf": [{"$ref": "#/$defs/O"}, {"$ref": "#/$defs/P"}]}}
+    "L": {"type": "array", "items": {"anyOf": [{"$ref": "#/$defs/O"}, {"$ref": "#/$defs/P"}]}},
+    "W1": {"anyOf": [{"$ref": "#/$defs/O"}, {"type": "null"}]},
+    "W2": {"anyOf": [{"$ref": "#/$defs/O"}, {"$ref": "#/$defs/P"}]}
 }"##;
 
 const SCHEMA: &str = r##"{"type": "object", "properties": {
@@ -261,7 +420,8 @@ const SCHEMA: &str = r##"{"type": "object", "properties": {
     "x": {},
     "m": {"type": "object", "properties": {"z": {"type": "boolean"}}, "additionalProperties": {"type": "number"}},
     "s": {"anyOf": [{"type": "integer"}, {"type": "number"}, {"type": "string"}]},
-    "d": {"type": "string", "format": "date"}
+    "d": {"type": "string", "format": "date"},
+    "w": {"anyOf": [{"$ref": "#/$defs/W1"}, {"$ref": "#/$defs/W2"}]}
 }}"##;
 
 const ARGS: &[&str] = &[
@@ -284,6 +444,9 @@ const ARGS: &[&str] = &[
     r#"{"s": 99999999999999999999}"#,
     r#"{"zz": 1, "aa": 2}"#,
     r#"{"d": "2024-02-30"}"#,
+    r#"{"w": {"k1": "a"}}"#,
+    r#"{"w": {"k2": 1}}"#,
+    r#"{"w": null}"#,
 ];
 
 /// Value keywords: numeric bounds (exact, and out of range), lengths in Unicode scalar values,
@@ -519,8 +682,7 @@ fn a_caught_panic_mid_walk_leaves_the_tables_empty() {
     let mut scratch = ValidationScratch::default();
     let input =
         call(r#"{"l": [{"k0": 1}, {"k1": "a"}, {"k0": 2}, {"k1": "b"}], "n": {"a": {"a": {}}}}"#);
-    let previous = std::panic::take_hook();
-    std::panic::set_hook(Box::new(|_| {}));
+    quiet_test_panics();
     for at in 1..40 {
         reset(Some(at));
         let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -534,7 +696,503 @@ fn a_caught_panic_mid_walk_leaves_the_tables_empty() {
         let (ordinary, scratched) = both(&server, &mut scratch, r#"{"u": {"k0": "a"}}"#);
         assert_eq!(scratched, ordinary, "after the panic at visit {at}");
     }
-    std::panic::set_hook(previous);
+}
+
+#[test]
+fn the_scratch_stays_four_vector_handles_and_makes_one_workspace_at_first_use() {
+    assert_eq!(std::mem::size_of::<ValidationScratch>(), 96);
+    assert_eq!(std::mem::align_of::<ValidationScratch>(), 8);
+    let mut scratch = ValidationScratch::default();
+    assert_eq!(
+        scratch.work_vector_for_tests(),
+        (0, 0),
+        "default() allocates nothing"
+    );
+    let server = server(DEFS, SCHEMA, false);
+    for _ in 0..3 {
+        let typed = server
+            .validate_input_with(&call(r#"{"u": {"k0": 1}}"#), &mut scratch)
+            .unwrap();
+        assert_eq!(
+            scratch.work_vector_for_tests(),
+            (1, 1),
+            "exactly one workspace"
+        );
+        scratch.recycle(typed);
+        assert_eq!(scratch.work_vector_for_tests(), (1, 1));
+    }
+}
+
+// Bounded clearing, on one logged table with keys placed by their hash: the 64-key log, the
+// removal budget, a high-water mark that lowers it, and recovery of an entry the log missed.
+
+/// `count` keys after `*next` whose hash picks bucket `start` of a table of `buckets` buckets, so
+/// that inserted in order into empty slots they fill the slots from `start` on.
+fn keys_at(start: usize, buckets: usize, count: usize, next: &mut usize) -> Vec<SiteId> {
+    let mut keys = Vec::new();
+    while keys.len() < count {
+        *next += 1;
+        let key = SiteId(*next);
+        let hash = AddrBuild::default().hash_one(key);
+        if usize::try_from(hash % buckets as u64) == Ok(start) {
+            keys.push(key);
+        }
+    }
+    keys
+}
+
+/// `count` keys after `*next`, wherever their hash puts them.
+fn spread(count: usize, next: &mut usize) -> Vec<SiteId> {
+    (0..count)
+        .map(|_| {
+            *next += 1;
+            SiteId(*next)
+        })
+        .collect()
+}
+
+/// A logged table whose storage has 64 buckets (capacity 56) and no tombstones.
+fn table_of_64() -> Logged<SiteId, usize> {
+    let mut table = Logged::new();
+    table.map = HashMap::with_capacity_and_hasher(56, AddrBuild::default());
+    assert_eq!(table.map.capacity(), 56);
+    table
+}
+
+/// One call: insert `keys`, then clean up.
+fn one_call(table: &mut Logged<SiteId, usize>, keys: &[SiteId]) {
+    for &key in keys {
+        table.insert(key, key.0);
+    }
+    table.cleanup();
+    assert!(table.map.is_empty());
+    assert_eq!((table.logged, table.overflow), (0, false));
+}
+
+/// Sixteen keys in one run of sixteen slots: removing each leaves a tombstone, so `E` becomes 16.
+fn run_of_sixteen(table: &mut Logged<SiteId, usize>, next: &mut usize) {
+    one_call(table, &keys_at(8, 64, 16, next));
+    assert_eq!((table.clean, table.high, table.debt), (56, 16, 16));
+    assert_eq!(table.map.capacity(), 40, "the tombstones still take room");
+    assert_eq!(
+        table.stats,
+        LoggedStats {
+            removals: 16,
+            ..LoggedStats::default()
+        }
+    );
+}
+
+#[test]
+fn a_logged_table_removes_its_keys_up_to_the_budget_and_wipes_past_it() {
+    let mut next = 0;
+    let mut table = table_of_64();
+    run_of_sixteen(&mut table, &mut next);
+    // An empty call keeps H and E and does no work.
+    one_call(&mut table, &[]);
+    assert_eq!((table.clean, table.high, table.debt), (56, 16, 16));
+    assert_eq!(table.stats.removals, 16);
+    // T = min(56 / 2, 56 - 16) = 28 and E + n = 16 + 12 = T: removed one by one. A run of twelve
+    // leaves no tombstone, so E stays 16.
+    let run = keys_at(32, 64, 13, &mut next);
+    one_call(&mut table, &run[..12]);
+    assert_eq!(
+        (table.debt, table.stats.removals, table.stats.budget_wipes),
+        (16, 28, 0)
+    );
+    // E + n = 29 > T: wiped before any removal, keeping the storage without its tombstones.
+    one_call(&mut table, &run);
+    assert_eq!(
+        (table.debt, table.stats.removals, table.stats.budget_wipes),
+        (0, 28, 1)
+    );
+    assert_eq!(table.map.capacity(), 56);
+    assert_eq!(table.stats.overflow_wipes + table.stats.recoveries, 0);
+}
+
+#[test]
+fn a_raised_high_water_mark_lowers_the_budget_below_the_debt() {
+    let mut next = 0;
+    let mut table = table_of_64();
+    run_of_sixteen(&mut table, &mut next);
+    // Sixteen new keys reuse the sixteen tombstones (the debt stays), and 25 more take empty
+    // slots, so H becomes 41 without new storage: T = min(28, 56 - 41) = 15 < E = 16.
+    let mut keys = keys_at(8, 64, 16, &mut next);
+    keys.extend(spread(25, &mut next));
+    for &key in &keys {
+        table.insert(key, 0);
+    }
+    assert!(table.map.capacity() <= 56, "no new storage");
+    assert_eq!(table.debt, 16, "reused tombstones do not pay the debt");
+    table.cleanup();
+    assert!(table.map.is_empty());
+    assert_eq!((table.clean, table.high, table.debt), (56, 41, 0));
+    assert_eq!(
+        (
+            table.stats.budget_wipes,
+            table.stats.overflow_wipes,
+            table.stats.removals
+        ),
+        (1, 0, 16),
+        "41 keys fit the log, so the debt alone wiped the table"
+    );
+}
+
+#[test]
+fn the_budget_keeps_room_for_the_high_water_mark() {
+    // H = 41 on 56 slots gives T = min(28, 56 - 41) = 15, so a 16-key call wipes the table
+    // instead of leaving sixteen tombstones in the room a 41-entry repeat needs. Half the
+    // capacity alone (28) would remove the keys one by one.
+    let mut next = 0;
+    let mut table = table_of_64();
+    one_call(&mut table, &spread(41, &mut next));
+    assert_eq!((table.clean, table.high, table.debt), (56, 41, 0));
+    assert_eq!(table.stats.budget_wipes, 1);
+    one_call(&mut table, &keys_at(8, 64, 16, &mut next));
+    assert_eq!(
+        (table.debt, table.stats.budget_wipes, table.stats.removals),
+        (0, 2, 0)
+    );
+    assert_eq!(table.map.capacity(), 56, "no tombstone left behind");
+}
+
+#[test]
+fn new_storage_resets_the_debt_and_keeps_the_high_water_mark() {
+    let mut next = 0;
+    let mut table = table_of_64();
+    run_of_sixteen(&mut table, &mut next);
+    // 60 keys need more room than the 40 left, so the table moves to 128 buckets.
+    one_call(&mut table, &spread(60, &mut next));
+    assert_eq!((table.clean, table.high, table.debt), (112, 60, 0));
+    assert_eq!(table.map.capacity(), 112);
+    // A later small call is removed key by key on the new storage.
+    one_call(&mut table, &spread(3, &mut next));
+    assert_eq!(table.high, 60);
+    assert_eq!(table.stats.budget_wipes, 1, "only the 60-key call wiped");
+}
+
+#[test]
+fn the_log_takes_64_keys_and_the_65th_wipes_the_table() {
+    for (count, removals, overflow_wipes) in [(63, 63, 0), (64, 64, 0), (65, 0, 1)] {
+        let mut next = 0;
+        let mut table = Logged::new();
+        table.map = HashMap::with_capacity_and_hasher(448, AddrBuild::default());
+        one_call(&mut table, &spread(count, &mut next));
+        assert_eq!(table.stats.removals, removals, "{count} keys");
+        assert_eq!(table.stats.overflow_wipes, overflow_wipes, "{count} keys");
+        assert_eq!(table.stats.budget_wipes + table.stats.recoveries, 0);
+        assert_eq!(table.map.capacity(), 448);
+    }
+}
+
+#[test]
+fn an_update_is_not_logged_and_reserves_no_room() {
+    let mut table = table_of_64();
+    table.insert(SiteId(1), 1);
+    let capacity = table.map.capacity();
+    table.insert(SiteId(1), 2);
+    assert_eq!((table.logged, table.map.capacity()), (1, capacity));
+    assert_eq!(table.get(&SiteId(1)), Some(&2));
+    table.cleanup();
+    assert!(table.map.is_empty());
+    assert_eq!(table.stats.removals, 1);
+}
+
+#[test]
+fn a_logged_key_that_was_never_added_is_removed_as_an_attempt() {
+    let mut table = table_of_64();
+    // An interruption between logging a key and adding it leaves the key in the log only.
+    table.insert(SiteId(1), 1);
+    table.keys[1] = SiteId(2);
+    table.logged = 2;
+    table.cleanup();
+    assert!(table.map.is_empty());
+    assert_eq!(
+        (table.stats.removals, table.stats.recoveries, table.debt),
+        (2, 0, 0)
+    );
+    // On an empty table the cleanup does no work at all.
+    table.keys[0] = SiteId(3);
+    table.logged = 1;
+    table.cleanup();
+    assert_eq!((table.logged, table.stats.removals, table.debt), (0, 2, 0));
+}
+
+#[test]
+fn an_entry_that_escaped_the_log_is_wiped_and_counted() {
+    let mut table = table_of_64();
+    table.insert(SiteId(1), 1);
+    table.map.insert(SiteId(2), 2);
+    table.cleanup();
+    assert!(table.map.is_empty());
+    assert_eq!((table.stats.removals, table.stats.recoveries), (1, 1));
+    assert_eq!(table.debt, 0);
+}
+
+// Entry reset, exit reset and caught panic: one row per store, both public entries.
+
+#[derive(Debug, Clone, Copy)]
+enum Entry {
+    Input,
+    Output,
+}
+
+/// A server whose one array parameter takes the eligible array fast path.
+fn fast_server() -> ServerDescription {
+    let schema = r#"{"type": "object", "properties": {"a": {"type": "array", "items": {"type": "integer"}}}}"#;
+    ServerDescription::from_json_str(&format!(
+        r#"[{{"name": "t", "inputSchema": {schema}, "outputSchema": {schema}}}]"#
+    ))
+    .unwrap()
+}
+
+/// One public scratch call of tool `tool` on `args`, its result as text, the result kept until
+/// the caller has looked at the scratch, then recycled.
+fn scratch_call(
+    server: &ServerDescription,
+    scratch: &mut ValidationScratch,
+    entry: Entry,
+    tool: &str,
+    args: &str,
+    check: impl FnOnce(&ValidationScratch),
+) -> String {
+    match entry {
+        Entry::Input => {
+            let input = Input::from_json_str(&format!(
+                r#"{{"params":{{"name":"{tool}","arguments":{args}}}}}"#
+            ))
+            .unwrap();
+            let typed = server.validate_input_with(&input, scratch);
+            check(scratch);
+            let text = result_text(typed.as_ref().map(|t| t.get_args()));
+            if let Ok(typed) = typed {
+                scratch.recycle(typed);
+            }
+            text
+        }
+        Entry::Output => {
+            let typed = server.validate_output_with(tool, &result(args), scratch);
+            check(scratch);
+            let text = result_text(typed.as_ref().map(|t| t.get_results()));
+            if let Ok(typed) = typed {
+                scratch.recycle_output(typed);
+            }
+            text
+        }
+    }
+}
+
+/// No logged table of the workspace has had to recover an entry that escaped its log.
+fn assert_no_recovery(scratch: &ValidationScratch) {
+    let Some(work) = scratch.workspace_for_tests() else {
+        return;
+    };
+    let recoveries = [
+        work.memo.stats.recoveries,
+        work.choices.stats.recoveries,
+        work.others.stats.recoveries,
+        work.kinds.stats.recoveries,
+    ];
+    assert_eq!(recoveries, [0; 4], "memo, choices, others, kinds");
+}
+
+/// Real `$ref` and union work: cached failures and a cached-failure hit, common and exceptional
+/// union choices, union kinds, present parameters and sorted additional members.
+const BUSY: &str = r#"{"l": [{"k0": 1}, {"k1": "a"}, {"k0": 2}, {"k1": "b"}],
+    "w": {"k1": "c"}, "n": {"a": {}}, "m": {"z": true, "b": 2, "a": 1}}"#;
+
+#[test]
+fn every_store_is_emptied_at_entry_and_on_every_exit_and_keeps_its_storage() {
+    let server = server(DEFS, SCHEMA, false);
+    let fast = fast_server();
+    // Route, server, tool, arguments, whether the route itself leaves the tables in use at its
+    // exit (if not, the exit hook seeds them, so the exit's own cleanup is what empties them).
+    let routes: [(&str, &ServerDescription, &str, &str, bool); 4] = [
+        ("success", &server, "t", BUSY, true),
+        (
+            "late error",
+            &server,
+            "t",
+            r#"{"l": [{"k0": 1}, {"k1": "a"}], "zz": 1}"#,
+            true,
+        ),
+        ("fast path", &fast, "t", r#"{"a": [1, 2]}"#, false),
+        ("unknown tool", &server, "nope", "{}", false),
+    ];
+    for (route, server, tool, args, in_use) in routes {
+        for entry in [Entry::Input, Entry::Output] {
+            let what = format!("{route}, {entry:?}");
+            let mut scratch = ValidationScratch::default();
+            seed(scratch.workspace_mut_for_tests());
+            let seeded = backing(scratch.workspace_for_tests().unwrap());
+            reset(None);
+            SEED_AT_EXIT.set(!in_use);
+            let text = scratch_call(server, &mut scratch, entry, tool, args, |scratch| {
+                // Immediately after the return, before recycle or the next entry.
+                assert_clean(scratch);
+                let kept = backing(scratch.workspace_for_tests().unwrap());
+                assert!(
+                    kept.iter()
+                        .zip(&seeded)
+                        .all(|(kept, seeded)| kept >= seeded),
+                    "{what}: storage kept, {kept:?} against {seeded:?}"
+                );
+            });
+            assert_eq!(
+                ENTERED.get(),
+                Some(Live::default()),
+                "{what}: emptied at entry"
+            );
+            let leaving = LEAVING.get().expect("the exit hook ran");
+            if in_use {
+                assert!(
+                    leaving.memo > 0 && leaving.slots > 0,
+                    "{what}: in use at exit, {leaving:?}"
+                );
+                assert!(leaving.choices > 0 && leaving.others > 0 && leaving.kinds > 0);
+            } else {
+                assert_eq!(leaving, Live::default(), "{what}: this route uses no table");
+                assert!(
+                    !SEED_AT_EXIT.get(),
+                    "{what}: the exit hook seeded the tables"
+                );
+            }
+            if route == "success" {
+                assert!(FAILURE_HITS.get() > 0, "{what}: a cached failure was used");
+                assert!(!text.starts_with("error"), "{what}: {text}");
+            }
+            assert_no_recovery(&scratch);
+            // The same scratch then gives the ordinary route's result.
+            let (ordinary, scratched) = both(server, &mut scratch, args);
+            assert_eq!(scratched, ordinary, "{what}: the next call");
+            assert_clean(&scratch);
+        }
+    }
+}
+
+#[test]
+fn a_caught_panic_at_any_visit_of_either_phase_leaves_every_store_empty() {
+    let server = server(DEFS, SCHEMA, false);
+    quiet_test_panics();
+    let mut seen = Live::default();
+    for phase in [1, 2] {
+        for entry in [Entry::Input, Entry::Output] {
+            let mut scratch = ValidationScratch::default();
+            for at in 1..60 {
+                if phase == 1 {
+                    reset(Some(at));
+                } else {
+                    reset_build(Some(at));
+                }
+                let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    scratch_call(&server, &mut scratch, entry, "t", BUSY, |_| {})
+                }));
+                let injected = INJECTED.get();
+                reset(None);
+                match caught {
+                    Err(payload) => {
+                        assert_eq!(payload.downcast_ref::<&str>(), Some(&MARKER));
+                        let live = injected.expect("the injection noted the workspace");
+                        seen.in_progress = seen.in_progress.max(live.in_progress);
+                        seen.memo = seen.memo.max(live.memo);
+                        seen.slots = seen.slots.max(live.slots);
+                        seen.order = seen.order.max(live.order);
+                        seen.present = seen.present.max(live.present);
+                    }
+                    Ok(_) => assert!(injected.is_none()),
+                }
+                assert_clean(&scratch);
+                assert_no_recovery(&scratch);
+                // A different input with a different outcome on the same scratch, then a success.
+                let (ordinary, scratched) = both(&server, &mut scratch, r#"{"u": {"k2": 1}}"#);
+                assert_eq!(scratched, ordinary, "phase {phase}, {entry:?}, visit {at}");
+                let (fresh_ordinary, fresh) = both(
+                    &server,
+                    &mut ValidationScratch::default(),
+                    r#"{"u": {"k2": 1}}"#,
+                );
+                assert_eq!((&fresh, &fresh_ordinary), (&scratched, &ordinary));
+                let (ordinary, scratched) = both(&server, &mut scratch, r#"{"u": {"k1": "x"}}"#);
+                assert_eq!(scratched, ordinary);
+                assert!(!scratched.contains("error"), "{scratched}");
+            }
+        }
+    }
+    // Some injection hit an active `$ref` pair with a stored memo result, a stored failure,
+    // an active sort segment and present parameters.
+    assert!(seen.in_progress > 0 && seen.memo > 0, "{seen:?}");
+    assert!(
+        seen.slots > 0 && seen.order > 0 && seen.present > 0,
+        "{seen:?}"
+    );
+}
+
+#[test]
+fn a_node_reused_at_the_same_address_gets_a_fresh_decision_on_the_next_call() {
+    // The `$ref`s sit below a union whose alternatives can walk the same value, so each pair is
+    // remembered. The argument's node keeps its address while its value changes in place, so
+    // a stale memo entry, choice or active pair from the first call would decide the second.
+    let server = server(DEFS, SCHEMA, false);
+    let mut scratch = ValidationScratch::default();
+    let mut input = call(r#"{"u": {"k0": 1}}"#);
+    let values = [
+        r#"{"u": {"k1": "a"}}"#,
+        r#"{"u": {"k0": 2}}"#,
+        r#"{"u": {"k2": 3}}"#,
+        r#"{"u": {"k1": "b"}}"#,
+    ];
+    let address = |input: &Input| std::ptr::from_ref(input.args.get("u").unwrap()).addr();
+    let first = address(&input);
+    for next in values {
+        let ordinary = result_text(server.validate_input(&input).as_ref().map(|t| t.get_args()));
+        let typed = server.validate_input_with(&input, &mut scratch);
+        let scratched = result_text(typed.as_ref().map(|t| t.get_args()));
+        assert_eq!(scratched, ordinary);
+        if let Ok(typed) = typed {
+            scratch.recycle(typed);
+        }
+        assert_clean(&scratch);
+        // Replace the value in place: same map slot, same address.
+        let replacement = call(next).args.remove("u").unwrap();
+        *input.args.get_mut("u").unwrap() = replacement;
+        assert_eq!(address(&input), first);
+    }
+}
+
+#[test]
+fn a_remembered_keyword_failure_is_read_back_within_the_call_and_not_kept() {
+    // `w` tries `W1` and then `W2`, and both try `K` first, below the union, so `K`'s failure on
+    // the member's `minimum` is remembered in the call's own records and read back once.
+    let server = server(CONSTRAINED_DEFS, CONSTRAINED_SCHEMA, false);
+    let mut scratch = ValidationScratch::default();
+    for entry in [Entry::Input, Entry::Output] {
+        for _ in 0..3 {
+            reset(None);
+            let text = scratch_call(
+                &server,
+                &mut scratch,
+                entry,
+                "t",
+                r#"{"w": {"k": 0}}"#,
+                |s| {
+                    assert_clean(s);
+                },
+            );
+            assert!(
+                text.contains("InvalidValueForUnionType"),
+                "{entry:?}: {text}"
+            );
+            assert_eq!(
+                FAILURE_HITS.get(),
+                1,
+                "{entry:?}: the failure was read back"
+            );
+            let leaving = LEAVING.get().expect("the exit hook ran");
+            assert!(leaving.memo > 0 && leaving.slots > 0, "{leaving:?}");
+            let (ordinary, scratched) = both(&server, &mut scratch, r#"{"w": {"k": 0}}"#);
+            assert_eq!(scratched, ordinary);
+        }
+    }
 }
 
 /// Every table of the scratch's workspace is empty.

@@ -637,7 +637,7 @@ impl<'s, 'v, 'w> ScratchWalk<'s, 'v, 'w> {
     /// loop, so one nesting level of the value uses a few small stack frames.
     fn accepts(&mut self, node: &'s CheckedType, val: &'v LocatedValue) -> Result<(), Refusal<'v>> {
         #[cfg(test)]
-        scratch_tests::reached();
+        scratch_tests::reached(self.work);
         match node {
             CheckedType::Constrained { inner, constraints } => {
                 self.accepts_constrained(inner, constraints, val)
@@ -867,6 +867,8 @@ impl<'s, 'v, 'w> ScratchWalk<'s, 'v, 'w> {
     #[inline(never)]
     fn recall(&self, pair: Pair) -> Option<Result<(), Refusal<'v>>> {
         let value = *self.work.memo.get(&pair)?;
+        #[cfg(test)]
+        scratch_tests::recalled(value);
         let Some(index) = value.checked_sub(1) else {
             return Some(Ok(()));
         };
@@ -905,6 +907,8 @@ impl<'s, 'v, 'w> ScratchWalk<'s, 'v, 'w> {
         mut node: &'s CheckedType,
         val: &'v LocatedValue,
     ) -> Result<TypedValue, Failure<'v>> {
+        #[cfg(test)]
+        scratch_tests::building(self.work);
         // Phase 1 already checked every keyword. Unwrap constraints in place, so this dispatcher
         // can tail-call the selected constructor at any nesting depth.
         while let CheckedType::Constrained { inner, .. } = node {
@@ -1261,4 +1265,4 @@ fn located_scalar_value(ty: &CheckedType, val: &LocatedValue) -> Option<TypedVal
 
 #[cfg(test)]
 #[path = "scratch_tests.rs"]
-mod scratch_tests;
+pub(crate) mod scratch_tests;
