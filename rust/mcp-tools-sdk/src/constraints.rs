@@ -476,6 +476,7 @@ pub(crate) struct Instances<'v> {
 
 impl<'v> Instances<'v> {
     /// The members of `map`, sorted by name once per call.
+    #[inline(never)]
     pub(crate) fn members(&mut self, map: &'v HashMap<SmolStr, Value>) -> SortedMembers<'v> {
         Rc::clone(self.members.entry(ptr::from_ref(map)).or_insert_with(|| {
             let mut members: Vec<_> = map.iter().collect();
@@ -483,7 +484,6 @@ impl<'v> Instances<'v> {
             members.into()
         }))
     }
-
     /// The key of `val`. Fails when any number in it is out of range. Each node's key is built
     /// once and then shared, so the keys of all of an input's nodes cost time linear in its size.
     pub(crate) fn key(&mut self, val: &'v Value) -> Result<Rc<ValueKey>, NumberError> {
@@ -887,6 +887,40 @@ pub(crate) fn render_prefix(val: &Value) -> String {
     };
     let _complete = renderer.value(val);
     renderer.out
+}
+
+/// The value keywords of one schema node, borrowed, for the general scratch route, which checks
+/// them on the parsed value.
+pub(crate) struct Keywords<'a> {
+    pub(crate) minimum: &'a Option<ExactNumber>,
+    pub(crate) maximum: &'a Option<ExactNumber>,
+    pub(crate) exclusive_minimum: &'a Option<ExactNumber>,
+    pub(crate) exclusive_maximum: &'a Option<ExactNumber>,
+    pub(crate) min_length: Option<u64>,
+    pub(crate) max_length: Option<u64>,
+    pub(crate) min_items: Option<u64>,
+    pub(crate) max_items: Option<u64>,
+    pub(crate) unique_items: bool,
+    pub(crate) const_value: &'a Option<JsonKey>,
+}
+
+impl Constraints {
+    /// This node's value keywords, borrowed.
+    #[inline]
+    pub(crate) fn keywords(&self) -> Keywords<'_> {
+        Keywords {
+            minimum: &self.minimum,
+            maximum: &self.maximum,
+            exclusive_minimum: &self.exclusive_minimum,
+            exclusive_maximum: &self.exclusive_maximum,
+            min_length: self.min_length,
+            max_length: self.max_length,
+            min_items: self.min_items,
+            max_items: self.max_items,
+            unique_items: self.unique_items,
+            const_value: &self.const_value,
+        }
+    }
 }
 
 #[cfg(test)]

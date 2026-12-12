@@ -1562,6 +1562,11 @@ fn is_ipaddr(str: &str) -> bool {
     str.parse::<std::net::IpAddr>().is_ok() || str.parse::<ipnet::IpNet>().is_ok()
 }
 
+mod scratch_route;
+pub(crate) use scratch_route::{
+    validate_input_scratch, validate_output_scratch, workspace, Workspace,
+};
+
 #[cfg(test)]
 mod test {
     use super::*;
