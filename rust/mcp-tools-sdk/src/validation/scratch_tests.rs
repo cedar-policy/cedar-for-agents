@@ -761,6 +761,41 @@ fn a_scratch_that_only_takes_the_array_fast_path_keeps_its_traversal_stack() {
     }
 }
 
+#[test]
+fn a_singleton_object_with_an_additional_properties_schema_keeps_its_declared_shape() {
+    // One declared property, an `additionalProperties` schema and exactly that one member take the
+    // singleton shortcut, which must report the declared shape the ordinary route reports.
+    let schema = r#"{"type": "object", "properties": {"o": {"type": "object",
+        "properties": {"a": {"type": "integer"}}, "additionalProperties": {"type": "integer"}}}}"#;
+    let server = server("{}", schema, false);
+    let args = r#"{"o": {"a": 1}}"#;
+    let mut scratch = ValidationScratch::default();
+    for entry in [Entry::Input, Entry::Output] {
+        let ordinary = match entry {
+            Entry::Input => result_text(
+                server
+                    .validate_input(&call(args))
+                    .as_ref()
+                    .map(|t| t.get_args()),
+            ),
+            Entry::Output => result_text(
+                server
+                    .validate_output("t", &result(args))
+                    .as_ref()
+                    .map(|t| t.get_results()),
+            ),
+        };
+        assert!(
+            ordinary.contains("has_additional_properties: true"),
+            "{ordinary}"
+        );
+        for round in 0..2 {
+            let scratched = scratch_call(&server, &mut scratch, entry, "t", args, |_| {});
+            assert_eq!(scratched, ordinary, "{entry:?}, round {round}");
+        }
+    }
+}
+
 // Bounded clearing, on one logged table with keys placed by their hash: the 64-key log, the
 // removal budget, a high-water mark that lowers it, and recovery of an entry the log missed.
 
