@@ -456,22 +456,103 @@ const ARGS: &[&str] = &[
     r#"{"d": "2024-02-3\u0030"}"#,
 ];
 
+/// The scalar kinds that the scratch route handles on its own path. It checks integers and floats
+/// itself; for enums and the string formats it runs the ordinary route's check on a copy of the
+/// text and points the failure back at the input. It builds every typed value itself. Each kind
+/// appears alone; durations also appear in an array and in unions with another format or with a
+/// plain string.
+const FORMAT_SCHEMA: &str = r##"{"type": "object", "properties": {
+    "i": {"type": "integer"},
+    "f": {"type": "float"},
+    "e": {"type": "string", "enum": ["a", "b"]},
+    "dec": {"type": "string", "format": "decimal"},
+    "dt": {"type": "string", "format": "date-time"},
+    "dur": {"type": "string", "format": "duration"},
+    "ip4": {"type": "string", "format": "ipv4"},
+    "ip6": {"type": "string", "format": "ipv6"},
+    "ad": {"type": "array", "items": {"type": "string", "format": "duration"}},
+    "uf": {"anyOf": [{"type": "string", "format": "duration"}, {"type": "string", "format": "ipv4"}]},
+    "us": {"anyOf": [{"type": "string", "format": "duration"}, {"type": "string"}]}
+}}"##;
+
+/// Values each check takes and values it refuses, values of another JSON type, and escaped
+/// strings whose decoded text is checked. The numbers also take values that a narrower parse
+/// would get wrong: a negative integer, one past `i32`, one that an `f64` cannot hold exactly,
+/// and floats that an `f32` rounds or overflows. No row depends on the version of ipnet or on
+/// what the duration parser lets through.
+const FORMAT_ARGS: &[&str] = &[
+    r#"{"i": 1}"#,
+    r#"{"i": -1}"#,
+    r#"{"i": 3000000000}"#,
+    r#"{"i": 9007199254740993}"#,
+    r#"{"i": 1.5}"#,
+    r#"{"i": 99999999999999999999}"#,
+    r#"{"i": "x"}"#,
+    r#"{"f": 1.5}"#,
+    r#"{"f": 0.1}"#,
+    r#"{"f": 1e300}"#,
+    r#"{"f": 1e400}"#,
+    r#"{"f": "x"}"#,
+    r#"{"e": "a"}"#,
+    r#"{"e": "c"}"#,
+    r#"{"e": 5}"#,
+    r#"{"e": "\u0061"}"#,
+    r#"{"dec": "1.5"}"#,
+    r#"{"dec": "-0.25"}"#,
+    r#"{"dec": "1.23456"}"#,
+    r#"{"dec": 1.5}"#,
+    r#"{"dec": "1.\u0035"}"#,
+    r#"{"dt": "2024-02-29T12:00:00Z"}"#,
+    r#"{"dt": "2024-02-30T00:00:00Z"}"#,
+    r#"{"dt": 7}"#,
+    r#"{"dt": "2024-02-29T12:00:00\u005a"}"#,
+    r#"{"dur": "P1D"}"#,
+    r#"{"dur": "PT36H"}"#,
+    r#"{"dur": "1D"}"#,
+    r#"{"dur": "P1S"}"#,
+    r#"{"dur": true}"#,
+    r#"{"dur": "P\u0031D"}"#,
+    r#"{"ip4": "1.2.3.4"}"#,
+    r#"{"ip4": "10.0.0.0/8"}"#,
+    r#"{"ip4": "1.2.3"}"#,
+    r#"{"ip4": []}"#,
+    r#"{"ip4": "1.2.3.\u0034"}"#,
+    r#"{"ip6": "::1"}"#,
+    r#"{"ip6": "::g"}"#,
+    r#"{"ip6": null}"#,
+    r#"{"ip6": "::\u0031"}"#,
+    r#"{"ad": ["P1D", "1D", "PT1H"]}"#,
+    r#"{"ad": ["P1D", "PT1H"]}"#,
+    r#"{"uf": "P1D"}"#,
+    r#"{"uf": "1.2.3.4"}"#,
+    r#"{"uf": "x"}"#,
+    r#"{"us": "P1D"}"#,
+    r#"{"us": "x"}"#,
+    r#"{"us": 5}"#,
+];
+
+/// Each set of definitions, its schema and its arguments.
+const FIXTURES: &[(&str, &str, &[&str])] =
+    &[(DEFS, SCHEMA, ARGS), ("{}", FORMAT_SCHEMA, FORMAT_ARGS)];
+
 #[test]
 fn scratch_results_and_errors_equal_the_ordinary_route() {
-    for on_server in [false, true] {
-        let server = server(DEFS, SCHEMA, on_server);
-        let mut scratch = ValidationScratch::default();
-        for round in 0..3 {
-            for args in ARGS {
-                let (ordinary, scratched) = both(&server, &mut scratch, args);
-                assert_eq!(scratched, ordinary, "round {round}, args {args}");
-                assert_clean(&scratch);
+    for &(defs, schema, all_args) in FIXTURES {
+        for on_server in [false, true] {
+            let server = server(defs, schema, on_server);
+            let mut scratch = ValidationScratch::default();
+            for round in 0..3 {
+                for args in all_args {
+                    let (ordinary, scratched) = both(&server, &mut scratch, args);
+                    assert_eq!(scratched, ordinary, "round {round}, args {args}");
+                    assert_clean(&scratch);
+                }
             }
-        }
-        // A fresh scratch gives the same text as a reused one.
-        for args in ARGS {
-            let (ordinary, scratched) = both(&server, &mut ValidationScratch::default(), args);
-            assert_eq!(scratched, ordinary, "fresh scratch, args {args}");
+            // A fresh scratch gives the same text as a reused one.
+            for args in all_args {
+                let (ordinary, scratched) = both(&server, &mut ValidationScratch::default(), args);
+                assert_eq!(scratched, ordinary, "fresh scratch, args {args}");
+            }
         }
     }
 }
