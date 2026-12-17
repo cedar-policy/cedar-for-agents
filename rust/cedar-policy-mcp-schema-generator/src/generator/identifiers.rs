@@ -61,6 +61,45 @@ pub fn encode_id(name: &str) -> String {
 /// Prefix of a name derived by escaping
 const ESCAPE_PREFIX: &str = "CDRG26__";
 
+/// Marker placed right after `ESCAPE_PREFIX` in the tag type name used on a conflict (see
+/// `tag_type_name`). `encode_id` never produces it: after the prefix, every `_` starts an escape
+/// `_{hex}_` with lowercase hex digits, and `_Tag_` is not one.
+const TAG_CONFLICT_MARKER: &str = "_Tag_";
+
+/// Name of the entity type that holds the tags of the object type `obj_name` (an already
+/// encoded identifier) whose properties are `property_names` (raw MCP names). The tag type is
+/// declared in the namespace of the object, next to the types of its properties.
+///
+/// - Usually the name is `{obj_name}Tag`.
+/// - When some property's encoded name is already `{obj_name}Tag` (for instance the property
+///   `fooTag` of the object `foo`), the property keeps its name and the tag type is instead named
+///   `CDRG26___Tag_{obj_name}`. Any property counts, even one that declares no type of its own.
+///
+/// The result depends only on `obj_name` and `property_names`, so all callers agree on the name.
+/// The renamed form cannot collide with a property: it starts with `CDRG26__` followed by
+/// `_Tag_`, which `encode_id` never produces. It cannot collide with the tag type of another
+/// object, because `obj_name` is injective in the object's raw name.
+pub(super) fn tag_type_name<'a>(
+    obj_name: &UnreservedId,
+    property_names: impl IntoIterator<Item = &'a str>,
+) -> UnreservedId {
+    let default = format!("{obj_name}Tag");
+    let name = if property_names
+        .into_iter()
+        .any(|property_name| encode_id(property_name) == default)
+    {
+        format!("{ESCAPE_PREFIX}{TAG_CONFLICT_MARKER}{obj_name}")
+    } else {
+        default
+    };
+    #[expect(
+        clippy::expect_used,
+        reason = "obj_name is an identifier, and the added prefix, marker and suffix only contain identifier characters"
+    )]
+    UnreservedId::from_normalized_str(&name)
+        .expect("tag type name is a valid unreserved identifier")
+}
+
 /// `encode_id`, as an `UnreservedId`. `encode_id` always produces a normalized unreserved
 /// identifier, so this never fails.
 #[expect(
@@ -108,6 +147,41 @@ pub(super) static UNKNOWN_TYPE: LazyLock<UnreservedId> =
 #[cfg(test)]
 mod test {
     use super::*;
+
+    fn tag_name(obj: &str, properties: &[&str]) -> String {
+        tag_type_name(&encoded_id(obj), properties.iter().copied()).to_string()
+    }
+
+    #[test]
+    fn tag_type_name_is_suffixed_without_conflict() {
+        assert_eq!(tag_name("foo", &[]), "fooTag");
+        assert_eq!(tag_name("foo", &["bar", "Tag", "fooTa"]), "fooTag");
+        assert_eq!(tag_name("get-weather", &["x"]), "CDRG26__get_2d_weatherTag");
+    }
+
+    #[test]
+    fn tag_type_name_is_renamed_on_conflict() {
+        assert_eq!(tag_name("foo", &["fooTag"]), "CDRG26___Tag_foo");
+        assert_eq!(
+            tag_name("get-weather", &["get-weatherTag"]),
+            "CDRG26___Tag_CDRG26__get_2d_weather"
+        );
+        // The conflict is on the encoded names, whatever the raw name looks like.
+        assert_eq!(encode_id("fooTag"), "fooTag");
+        assert_eq!(tag_name("foo", &["bar", "fooTag"]), "CDRG26___Tag_foo");
+    }
+
+    #[test]
+    fn tag_type_names_do_not_collide_with_properties_or_each_other() {
+        // `foo` has a property `fooTag`, and `fooTag` is itself an object with tags.
+        let renamed = tag_name("foo", &["fooTag"]);
+        assert_ne!(renamed, encode_id("fooTag"));
+        assert_ne!(renamed, tag_name("fooTag", &[]));
+        assert_ne!(renamed, tag_name("fooTag", &["fooTagTag"]));
+        // No encoded property name equals the renamed form, even if it starts with `_Tag_`.
+        assert_ne!(encode_id("_Tag_foo"), renamed);
+        assert_ne!(encode_id("Tag_foo"), renamed);
+    }
 
     // Forces evaluation of lazy locks, so that we'll see any parse errors
     // regardless of whether the code that uses the identifier is covered by

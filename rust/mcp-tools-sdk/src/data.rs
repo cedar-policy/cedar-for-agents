@@ -137,11 +137,14 @@ pub enum TypedValue {
 /// A consumer uses this to encode the object consistently with its declaration,
 /// independent of which keys the runtime value happens to carry. Both fields
 /// mirror the predicates the schema generator keys on when it chooses an
-/// encoding: `properties.is_empty()` and `additional_properties.is_none()`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// encoding: `properties.is_empty()` and `additional_properties.is_none()`. It also lists
+/// the declared property names, which the schema generator uses to name the type that holds
+/// the object's tags.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeclaredObjectShape {
-    /// Whether the declaration listed no properties.
-    pub properties_empty: bool,
+    /// Names of the properties the declaration listed, in declaration order. This includes
+    /// optional properties that the runtime value does not carry.
+    pub property_names: Vec<SmolStr>,
     /// Whether the declaration had an `additionalProperties` *schema*, i.e.
     /// `PropertyType::Object::additional_properties` is `Some`.
     ///
@@ -151,6 +154,13 @@ pub struct DeclaredObjectShape {
     /// guard must key on the *closed* case specifically, not on this boolean:
     /// an open object (`additionalProperties: true`) must not be inlined.
     pub has_additional_properties: bool,
+}
+
+impl DeclaredObjectShape {
+    /// Whether the declaration listed no properties.
+    pub fn properties_empty(&self) -> bool {
+        self.property_names.is_empty()
+    }
 }
 
 #[doc(hidden)]

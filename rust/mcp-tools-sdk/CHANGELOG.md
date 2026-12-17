@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- `DeclaredObjectShape` now records the declared property names in `property_names: Vec<SmolStr>`, replacing the `properties_empty` field. `properties_empty()` is now a method, and the struct is no longer `Copy`. Consumers need the names to tell whether a declared property has the same name as the type the schema generator uses for the object's tags (#267).
+
 ## [0.5.0] - 2026-10-22
 
 ### Changed

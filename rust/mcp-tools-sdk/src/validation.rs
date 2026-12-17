@@ -213,7 +213,7 @@ fn validate_property_type(
                 properties: props,
                 additional_properties: additional_props,
                 declared_shape: DeclaredObjectShape {
-                    properties_empty: properties.is_empty(),
+                    property_names: properties.iter().map(|p| p.name().to_smolstr()).collect(),
                     has_additional_properties: additional_properties.is_some(),
                 },
             })
