@@ -266,7 +266,7 @@ version = "0.1.0"
 dependencies = [
  "cedar-policy",
  "cedar-policy-mcp-schema-generator",
- "mcp-tools-sdk",
+ "mcp-tools-sdk 0.6.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "serde",
  "serde_json",
  "thiserror",
@@ -327,7 +327,7 @@ dependencies = [
  "ipnet",
  "iso8601",
  "linked-hash-map",
- "mcp-tools-sdk",
+ "mcp-tools-sdk 0.6.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "miette",
  "nonempty",
  "serde",
@@ -343,7 +343,7 @@ name = "cedar-policy-mcp-schema-generator-python"
 version = "0.9.0"
 dependencies = [
  "cedar-policy-mcp-schema-generator",
- "mcp-tools-sdk",
+ "mcp-tools-sdk 0.6.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "pyo3",
  "serde",
  "serde_json",
@@ -355,7 +355,7 @@ version = "0.9.0"
 dependencies = [
  "cedar-policy-mcp-schema-generator",
  "getrandom",
- "mcp-tools-sdk",
+ "mcp-tools-sdk 0.6.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "serde",
  "serde_json",
  "uuid",
@@ -1203,6 +1203,22 @@ dependencies = [
  "miette",
  "smol_str",
  "tempfile",
+ "thiserror",
+]
+
+[[package]]
+name = "mcp-tools-sdk"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a88bd7c30ff9593746c7043158ebcd8ca9f3a84b0dff74eb2995550fa9a36121"
+dependencies = [
+ "chrono",
+ "ipnet",
+ "iso8601",
+ "itertools",
+ "linked-hash-map",
+ "miette",
+ "smol_str",
  "thiserror",
 ]
 
