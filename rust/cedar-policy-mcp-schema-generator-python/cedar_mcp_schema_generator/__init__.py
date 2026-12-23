@@ -116,6 +116,8 @@ def generate_request(
             - principal (str | None): Cedar EntityUID string.
             - action (str | None): Cedar action EntityUID string.
             - resource (str | None): Cedar resource EntityUID string.
+            - contextJson (str | None): Context as a JSON object string, with the
+              tool arguments under "input".
             - entitiesJson (str | None): Entities as a JSON array string.
             - error (str | None): Error message if generation failed.
     """

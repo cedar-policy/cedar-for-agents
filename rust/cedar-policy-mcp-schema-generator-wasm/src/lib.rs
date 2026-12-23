@@ -137,6 +137,8 @@ struct WasmRequestResult {
     action: Option<String>,
     /// The resource EntityUID string (e.g., `MyServer::McpServer::"server1"`).
     resource: Option<String>,
+    /// The context as a JSON object string. The tool arguments are under `input`.
+    context_json: Option<String>,
     /// The entities as a JSON array string.
     entities_json: Option<String>,
     /// Error message, `null` if successful.
@@ -167,7 +169,8 @@ struct WasmRequestResult {
 /// # Returns
 ///
 /// A JSON object with `principal`, `action`, `resource` (Cedar EntityUID
-/// strings), `entitiesJson` (JSON array string), `error`, and `isOk` fields.
+/// strings), `contextJson` (JSON object string, with the tool arguments under
+/// `input`), `entitiesJson` (JSON array string), `error`, and `isOk` fields.
 #[wasm_bindgen(js_name = "generateRequest")]
 #[expect(
     clippy::too_many_arguments,
@@ -197,7 +200,7 @@ pub fn generate_request(
     drop(config_json);
     serde_json::to_string(&result).unwrap_or_else(|e| {
         format!(
-            r#"{{"isOk":false,"error":"Serialization error: {}","principal":null,"action":null,"resource":null,"entitiesJson":null}}"#,
+            r#"{{"isOk":false,"error":"Serialization error: {}","principal":null,"action":null,"resource":null,"contextJson":null,"entitiesJson":null}}"#,
             e
         )
     })
@@ -275,6 +278,7 @@ fn generate_request_inner(
             principal: Some(components.principal),
             action: Some(components.action),
             resource: Some(components.resource),
+            context_json: Some(components.context_json),
             entities_json: Some(components.entities_json),
             error: None,
             is_ok: true,
@@ -288,6 +292,7 @@ fn req_err(error: String) -> WasmRequestResult {
         principal: None,
         action: None,
         resource: None,
+        context_json: None,
         entities_json: None,
         error: Some(error),
         is_ok: false,
@@ -1134,6 +1139,21 @@ mod request_tests {
             "resource was not namespaced correctly",
         );
 
+        // The context must contain the tool arguments. Scalars are inlined, and the
+        // nested object is a reference to one of the entities below.
+        let context: serde_json::Value = serde_json::from_str(
+            result
+                .context_json
+                .as_deref()
+                .expect("context_json present"),
+        )
+        .expect("context_json should be valid JSON");
+        assert_eq!(context["input"]["note"], "ok");
+        assert_eq!(
+            context["input"]["metadata"]["__entity"]["type"],
+            "TestServer::ingest::Input::metadata"
+        );
+
         // Entities must be the generator's real output, not a hardcoded "[]".
         let ej = result
             .entities_json
@@ -1162,6 +1182,7 @@ mod request_tests {
         assert!(result.principal.is_none());
         assert!(result.action.is_none());
         assert!(result.resource.is_none());
+        assert!(result.context_json.is_none());
         assert!(result.entities_json.is_none());
         assert!(result.error.is_some());
     }
@@ -1339,6 +1360,7 @@ mod request_tests {
         assert!(result.principal.is_none());
         assert!(result.action.is_none());
         assert!(result.resource.is_none());
+        assert!(result.context_json.is_none());
         assert!(result.entities_json.is_none());
     }
 
@@ -1348,12 +1370,18 @@ mod request_tests {
             principal: Some("NS::User::\"alice\"".to_string()),
             action: Some("NS::Action::\"read\"".to_string()),
             resource: Some("NS::McpServer::\"s1\"".to_string()),
+            context_json: Some("{}".to_string()),
             entities_json: Some("[]".to_string()),
             error: None,
             is_ok: true,
         };
         let json = serde_json::to_string(&result).expect("Should serialize");
         assert!(json.contains("\"isOk\":true"), "camelCase: {}", json);
+        assert!(
+            json.contains("\"contextJson\""),
+            "camelCase context: {}",
+            json
+        );
         assert!(
             json.contains("\"entitiesJson\""),
             "camelCase entities: {}",

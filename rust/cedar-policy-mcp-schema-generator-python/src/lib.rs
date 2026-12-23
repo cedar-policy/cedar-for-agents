@@ -90,6 +90,7 @@ struct RequestResult {
     principal: Option<String>,
     action: Option<String>,
     resource: Option<String>,
+    context_json: Option<String>,
     entities_json: Option<String>,
     error: Option<String>,
     is_ok: bool,
@@ -137,8 +138,8 @@ fn generate_schema(schema_stub: &str, tools_json: &str, config_json: Option<&str
 ///
 /// # Returns
 ///
-/// A JSON string with `principal`, `action`, `resource`, `entitiesJson`,
-/// `error`, and `isOk` fields.
+/// A JSON string with `principal`, `action`, `resource`, `contextJson`,
+/// `entitiesJson`, `error`, and `isOk` fields.
 #[pyfunction]
 #[pyo3(signature = (schema_stub, tools_json, input_json, principal_type, principal_id, resource_type, resource_id, config_json=None))]
 #[expect(
@@ -167,7 +168,7 @@ fn generate_request(
     );
     serde_json::to_string(&result).unwrap_or_else(|e| {
         format!(
-            r#"{{"isOk":false,"error":"Serialization error: {}","principal":null,"action":null,"resource":null,"entitiesJson":null}}"#,
+            r#"{{"isOk":false,"error":"Serialization error: {}","principal":null,"action":null,"resource":null,"contextJson":null,"entitiesJson":null}}"#,
             e
         )
     })
@@ -286,6 +287,7 @@ fn generate_request_inner(
             principal: Some(components.principal),
             action: Some(components.action),
             resource: Some(components.resource),
+            context_json: Some(components.context_json),
             entities_json: Some(components.entities_json),
             error: None,
             is_ok: true,
@@ -308,6 +310,7 @@ fn request_err(error: String) -> RequestResult {
         principal: None,
         action: None,
         resource: None,
+        context_json: None,
         entities_json: None,
         error: Some(error),
         is_ok: false,

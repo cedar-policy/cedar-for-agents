@@ -159,6 +159,10 @@ pub enum RequestGeneratorError {
     #[error(transparent)]
     #[diagnostic(transparent)]
     CedarContextConstructionError(#[from] ContextCreationError),
+    /// The context of the request cannot be represented in Cedar's JSON format
+    #[error("error during context serialization: {0}")]
+    #[diagnostic(transparent)]
+    ContextSerialization(#[from] cedar_policy_core::entities::json::err::JsonSerializationError),
     #[error(transparent)]
     #[diagnostic(transparent)]
     MCPValidationError(#[from] mcp_tools_sdk::err::ValidationError),
