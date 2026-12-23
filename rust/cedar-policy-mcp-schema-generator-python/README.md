@@ -72,6 +72,7 @@ if result["isOk"]:
     print(result["principal"])    # e.g., MyServer::User::"alice"
     print(result["action"])       # e.g., MyServer::Action::"read_file"
     print(result["resource"])     # e.g., MyServer::McpServer::"my-server"
+    print(result["contextJson"])  # JSON object, e.g., {"input": {"path": "/etc/hosts"}}
     print(result["entitiesJson"]) # JSON array of entities
 ```
 
@@ -116,7 +117,7 @@ Returns `{"isOk": bool, "schema": str|None, "schemaJson": str|None, "error": str
 
 ### `generate_request(schema_stub, tools, input, *, principal_type, principal_id, resource_type, resource_id, config=None) -> dict`
 
-Returns `{"isOk": bool, "principal": str|None, "action": str|None, "resource": str|None, "entitiesJson": str|None, "error": str|None}`.
+Returns `{"isOk": bool, "principal": str|None, "action": str|None, "resource": str|None, "contextJson": str|None, "entitiesJson": str|None, "error": str|None}`.
 
 ## License
 

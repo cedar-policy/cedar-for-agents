@@ -111,6 +111,18 @@ class TestGenerateRequest:
         entities = json.loads(result["entitiesJson"])
         assert isinstance(entities, list)
 
+    def test_context_json_contains_tool_arguments(self):
+        result = generate_request(
+            STUB,
+            TOOLS,
+            {"params": {"tool": "read_file", "args": {"path": "/etc/hosts"}}},
+            principal_type="User",
+            principal_id="alice",
+            resource_type="McpServer",
+            resource_id="s1",
+        )
+        assert json.loads(result["contextJson"]) == {"input": {"path": "/etc/hosts"}}
+
     def test_invalid_input(self):
         result = generate_request(
             STUB,
@@ -123,6 +135,7 @@ class TestGenerateRequest:
         )
         assert result["isOk"] is False
         assert "Invalid tool input" in result["error"]
+        assert result["contextJson"] is None
 
     def test_invalid_stub(self):
         result = generate_request(
