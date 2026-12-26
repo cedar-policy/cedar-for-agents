@@ -302,7 +302,9 @@ fn a_remembered_result_is_not_reused_for_another_parameter() {
             r#"{"p": [1, 2], "q": [1]}"#,
         ] {
             let text = both_text(&tool, args);
-            if text.starts_with("Ok ") {
+            // A fraction fails both shapes, so `[1]` beside `[1.5]`, in either order, is refused
+            // below the union too; an Ok for it fails the test.
+            if text.starts_with("Ok ") && !args.contains("1.5") {
                 // Only the integer array accepts `[1, 2]`.
                 assert!(t.contains(r#""items": {"#), "{t} {args}: {text}");
             } else {
