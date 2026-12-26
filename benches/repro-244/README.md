@@ -15,9 +15,9 @@ library.
 | `rust/` | The five Rust files `prepare` adds to each side's tree: `kit_time.rs`, `kit_faults.rs`, `kit_small.rs`, `kit_fixtures.rs` and `shapes.rs`. |
 | `selftest/` | Two test-only patches, `plant-delay.patch` and `plant-alloc.patch`, that plant a known defect in a separate copy of a change side. |
 | `commits.json` | The commits that `prepare --commits commits.json` builds, each pinned by its full commit id: the heads of the two pull requests (`pr1`, `pr2`) and the `main` commit they are based on. |
-| `claims.tsv` | One row per headline figure in the pull request descriptions: the body phrase, shape, size, entry, mode, statistic, sides, the published value and the `compare.py` command that gives it. |
+| `claims.tsv` | One row per headline figure in the pull request descriptions: the body phrase, shape, size, entry, mode, statistic, sides, `value_side` (whose value the row holds), the published value and the `compare.py` command that gives it. 59 of its 87 values stand in no table of this folder; they come from the same headline run. |
 | `rows.headline.tsv` | The headline run's rows, one per line: mode, shape, size and the sides it runs on. `run --rows headline` reads it. |
-| `results.headline.md` | The headline run's full results table for the second pull request: each row's `main` value, its value, their ratio, and whether `main`'s three process values were within 5% in each invocation. |
+| `results.headline.md` | The headline run's full results table for the second pull request: each row's `main` value, its value, the middle one of the three invocations' ratios (so it can differ from one shown value divided by the other), and whether `main`'s three process values were within 5% in each invocation. |
 
 ## Stages
 
