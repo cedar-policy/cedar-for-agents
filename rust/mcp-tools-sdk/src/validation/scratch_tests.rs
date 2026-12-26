@@ -598,6 +598,7 @@ fn a_caught_panic_mid_walk_leaves_the_tables_empty() {
     let input =
         call(r#"{"l": [{"k0": 1}, {"k1": "a"}, {"k0": 2}, {"k1": "b"}], "n": {"a": {"a": {}}}}"#);
     quiet_test_panics();
+    let mut fired = 0;
     for at in 1..40 {
         reset(Some(at));
         let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -605,12 +606,16 @@ fn a_caught_panic_mid_walk_leaves_the_tables_empty() {
         }));
         if let Err(payload) = caught {
             assert_eq!(payload.downcast_ref::<&str>(), Some(&MARKER));
+            fired += 1;
         }
         reset(None);
         assert_clean(&scratch);
         let (ordinary, scratched) = both(&server, &mut scratch, r#"{"u": {"k0": "a"}}"#);
         assert_eq!(scratched, ordinary, "after the panic at visit {at}");
     }
+    // One panic for each visit the walk of this input makes, up to the 39 planned. The count
+    // follows the schema, the input and the walk's code, not the machine or the toolchain.
+    assert_eq!(fired, 28);
 }
 
 #[test]
@@ -624,6 +629,14 @@ fn the_scratch_stays_four_vector_handles_and_makes_one_workspace_at_first_use() 
         "default() allocates nothing"
     );
     let server = server(DEFS, SCHEMA, false);
+    // A call for a tool the server does not have stops at the tool lookup and makes no workspace.
+    let unknown = Input::from_json_str(r#"{"params":{"name":"nope","arguments":{}}}"#).unwrap();
+    assert!(server.validate_input_with(&unknown, &mut scratch).is_err());
+    assert_eq!(
+        scratch.work_vector_for_tests(),
+        (0, 0),
+        "an unknown tool makes no workspace"
+    );
     for _ in 0..3 {
         let typed = server
             .validate_input_with(&call(r#"{"u": {"k0": 1}}"#), &mut scratch)
@@ -1151,6 +1164,16 @@ fn a_node_reused_at_the_same_address_gets_a_fresh_decision_on_the_next_call() {
         *input.args.get_mut("u").unwrap() = replacement;
         assert_eq!(address(&input), first);
     }
+    // The last value follows a refused one at the same address, and is decided afresh too.
+    let ordinary = result_text(server.validate_input(&input).as_ref().map(|t| t.get_args()));
+    let typed = server.validate_input_with(&input, &mut scratch);
+    let scratched = result_text(typed.as_ref().map(|t| t.get_args()));
+    assert_eq!(scratched, ordinary);
+    assert!(!scratched.contains("error"), "{scratched}");
+    if let Ok(typed) = typed {
+        scratch.recycle(typed);
+    }
+    assert_clean(&scratch);
 }
 
 /// Every table of the scratch's workspace is empty.
