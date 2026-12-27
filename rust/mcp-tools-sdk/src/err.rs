@@ -17,6 +17,8 @@
 //! This module contains definitions for errors that can occur when deserializing a MCP server's
 //! tool descriptions.
 
+use super::constraints::render_prefix;
+use super::data::Value;
 use super::parser::{json_value::LocatedValue, loc::Loc};
 use miette::Diagnostic;
 use smol_str::SmolStr;
@@ -369,6 +371,26 @@ pub enum ValidationError {
         help = "Ensure input value matches expected type in MCP tool description"
     )]
     InvalidValueForType,
+
+    /// A value has the expected type but fails a JSON Schema value keyword of its schema
+    /// (`minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum`, `minLength`, `maxLength`,
+    /// `minItems`, `maxItems`, `uniqueItems` or `const`)
+    #[error("Value violates the `{}` constraint: {}", .0.keyword(), .0.value())]
+    #[diagnostic(
+        code = "validation_error::constraint_violated",
+        help = "Ensure the value satisfies the value constraints in the MCP tool description"
+    )]
+    ConstraintViolated(ConstraintViolation),
+
+    /// A `$ref` was resolved again for the same part of the value it was already being checked
+    /// against, so its definitions refer to themselves without stepping into an array element,
+    /// tuple element or object member. Validation stops at the first such `$ref`.
+    #[error("Type definition `{}` refers to itself without consuming any part of the value", .0.name())]
+    #[diagnostic(
+        code = "validation_error::recursive_reference",
+        help = "Ensure every `$ref` cycle in the MCP tool description passes through an array, tuple or object"
+    )]
+    RecursiveReference(RecursiveReferenceError),
 }
 
 impl ValidationError {
@@ -444,6 +466,19 @@ impl ValidationError {
             name: name.to_string(),
         })
     }
+
+    /// `value` failed the value keyword `keyword`.
+    pub(crate) fn constraint_violated(keyword: &'static str, value: &Value) -> Self {
+        Self::ConstraintViolated(ConstraintViolation {
+            keyword,
+            value: render_prefix(value),
+        })
+    }
+
+    /// The `$ref` to the definition `name` repeated without consuming any part of the value.
+    pub(crate) fn recursive_reference(name: SmolStr) -> Self {
+        Self::RecursiveReference(RecursiveReferenceError { name })
+    }
 }
 
 #[derive(Debug, Error)]
@@ -484,4 +519,38 @@ pub(crate) struct UnexpectedPropertyError {
 #[derive(Debug)]
 pub(crate) struct UnexpectedTypeNameError {
     name: String,
+}
+
+/// Details of the JSON Schema check that produced a [`ValidationError::ConstraintViolated`] error.
+#[derive(Debug)]
+pub struct ConstraintViolation {
+    keyword: &'static str,
+    value: String,
+}
+
+impl ConstraintViolation {
+    /// The JSON Schema keyword the value failed, for example `minimum`.
+    pub fn keyword(&self) -> &str {
+        self.keyword
+    }
+
+    /// The first 100 Unicode scalar values of the offending value's compact JSON rendering:
+    /// object members sorted by decoded name, array order kept, numbers in their original
+    /// spelling. Longer renderings are cut with no marker.
+    pub fn value(&self) -> &str {
+        &self.value
+    }
+}
+
+/// Details of a [`ValidationError::RecursiveReference`] error.
+#[derive(Debug)]
+pub struct RecursiveReferenceError {
+    name: SmolStr,
+}
+
+impl RecursiveReferenceError {
+    /// The name of the definition whose `$ref` repeated, without the `#/$defs/` prefix.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
 }

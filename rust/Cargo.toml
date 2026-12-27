@@ -32,7 +32,7 @@ repository = "https://github.com/cedar-policy/cedar-for-agents"
 # "deny" here even if setting to "warn" has the same effect.
 [workspace.lints.rust]
 unsafe_code = "forbid"
-unexpected_cfgs = { level = 'deny', check-cfg = ['cfg(kani)', 'cfg(fuzzing)'] }
+unexpected_cfgs = { level = 'deny', check-cfg = ['cfg(kani)', 'cfg(fuzzing)', 'cfg(scratch_diagnostics)'] }
 missing_debug_implementations = "deny"
 rust_2018_idioms = { level = "deny", priority = -1 }
 

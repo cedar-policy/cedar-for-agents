@@ -16,6 +16,11 @@
 
 //! The `data` modules defines data representations for the values in MCP tool inputs.
 
+pub(crate) mod scratch;
+#[cfg(scratch_diagnostics)]
+pub use scratch::scratch_diagnostics;
+pub use scratch::ValidationScratch;
+
 use smol_str::{SmolStr, ToSmolStr};
 use std::collections::HashMap;
 use std::path::Path;
@@ -175,7 +180,7 @@ impl From<&LocatedValue> for Value {
         } else if let Some(b) = val.get_bool() {
             Value::Bool(b)
         } else if let Some(num_str) = val.get_numeric_str() {
-            Value::Number(Number(num_str.to_smolstr()))
+            Value::Number(Number(SmolStr::from(num_str)))
         } else if let Some(s) = val.get_smolstr() {
             Value::String(s)
         } else if let Some(arr) = val.get_array() {
@@ -418,6 +423,13 @@ impl TypedOutput {
     /// Get a returned result from an MCP tool if it exists
     pub fn get_result(&self, res: &str) -> Option<&TypedValue> {
         self.results.get(res)
+    }
+}
+
+impl Number {
+    /// The number written as `lexeme` in the input.
+    pub(crate) fn from_lexeme(lexeme: &str) -> Self {
+        Self(SmolStr::from(lexeme))
     }
 }
 

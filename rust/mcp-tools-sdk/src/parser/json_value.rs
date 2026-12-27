@@ -401,6 +401,17 @@ impl LocatedValue {
     }
 }
 
+impl LocatedValue {
+    /// Returns the decoded text of a String value, which a clone shares, or `None` if this
+    /// [`LocatedValue`] is not of kind String.
+    pub(crate) fn get_decoded(&self) -> Option<&SmolStr> {
+        match &self.kind {
+            ValueKind::String(s) => Some(s),
+            _ => None,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

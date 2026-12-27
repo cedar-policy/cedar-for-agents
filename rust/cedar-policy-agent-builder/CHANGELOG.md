@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- With crate `mcp-tools-sdk`'s value validation (#244), building a schema from tool descriptions with a malformed JSON Schema value keyword (for example `"minimum": "0"`) fails with a `SchemaError` at stage `parse_server_description`. Its message is the loader error's text, such as `Encountered unexpected JSON type while deserializing JSON Schema Property Type.`, which does not name the keyword. A value keyword written on the root `inputSchema` or `outputSchema` object is not read, so a malformed one there does not fail.
+
 ## [0.1.0] - Coming soon
 
 ### Added
