@@ -76,6 +76,7 @@ describe("generateRequest", () => {
     assert.ok(result.principal.includes("alice"), "Principal should reference alice");
     assert.ok(result.action.includes("read_file"), "Action should reference the tool");
     assert.ok(result.resource.includes("my-server"), "Resource should reference the server");
+    assert.deepEqual(JSON.parse(result.contextJson), { input: { path: "/etc/hosts" } });
     assert.ok(result.entitiesJson.length > 0, "Entities JSON should not be empty");
   });
 

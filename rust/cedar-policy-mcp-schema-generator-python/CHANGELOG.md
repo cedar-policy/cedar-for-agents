@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `generate_request` returns `contextJson`, the context of the request in Cedar's JSON format. The converted tool arguments are under `input`, so the result can be used to evaluate policies that refer to them (#243).
+
+### Changed
+- `generate_request` returns an error when the context cannot be represented in Cedar's JSON format, e.g., when a tool argument is named `__entity`, `__extn` or `__expr` (#243).
+
 ## [0.9.0] - 2026-12-17
 
 Version upgrade to crate `cedar-policy-mcp-schema-generator` v0.9.0.

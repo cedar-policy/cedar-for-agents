@@ -117,6 +117,7 @@ Generates Cedar authorization request components from an MCP tool call.
 | `principal` | `string \| null` | Principal EntityUID (e.g., `MyServer::User::"alice"`) |
 | `action` | `string \| null` | Action EntityUID (e.g., `MyServer::Action::"read_file"`) |
 | `resource` | `string \| null` | Resource EntityUID (e.g., `MyServer::McpServer::"my-server"`) |
+| `contextJson` | `string \| null` | Context as a JSON object string, with the tool arguments under `input` |
 | `entitiesJson` | `string \| null` | Entities as a JSON array string |
 | `error` | `string \| null` | Error message if generation failed |
 | `isOk` | `boolean` | Whether generation succeeded |
@@ -163,6 +164,7 @@ if (result.isOk) {
   console.log(result.principal);    // MyServer::User::"alice"
   console.log(result.action);       // MyServer::Action::"read_file"
   console.log(result.resource);     // MyServer::McpServer::"my-server"
+  console.log(result.contextJson);  // {"input":{"path":"/etc/config.yaml"}}
   console.log(result.entitiesJson); // JSON array of entities for isAuthorized()
 } else {
   console.error(result.error);

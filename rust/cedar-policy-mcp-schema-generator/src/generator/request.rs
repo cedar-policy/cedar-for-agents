@@ -40,8 +40,8 @@ use uuid::Uuid;
 /// passing to Cedar's WASM `isAuthorized()` or equivalent evaluation engine.
 ///
 /// All entity UIDs are formatted as Cedar EntityUID strings
-/// (e.g., `MyServer::User::"alice"`). Entities are serialized as a JSON
-/// string (array of entity objects).
+/// (e.g., `MyServer::User::"alice"`). The context is serialized as a JSON
+/// string (object), and entities as a JSON string (array of entity objects).
 #[derive(Clone, Debug)]
 pub struct AuthorizationComponents {
     /// The principal EntityUID as a Cedar string.
@@ -50,6 +50,9 @@ pub struct AuthorizationComponents {
     pub action: String,
     /// The resource EntityUID as a Cedar string.
     pub resource: String,
+    /// The context serialized as a JSON object string, in Cedar's JSON format.
+    /// The converted tool arguments are under the `input` key.
+    pub context_json: String,
     /// The entities serialized as a JSON array string.
     pub entities_json: String,
 }
@@ -232,8 +235,9 @@ impl RequestGenerator {
     /// types directly — for example, WASM bindings or REST API bridges.
     ///
     /// Returns the principal, action, and resource as Cedar EntityUID strings,
-    /// and the entities as a JSON array. The caller is responsible for
-    /// constructing context from the MCP tool input.
+    /// the context of the request as a JSON object, and the entities as a JSON
+    /// array. The context contains the converted tool input (and the tool output,
+    /// if provided and enabled in the config) in addition to `context`.
     pub fn generate_request_components(
         &self,
         input: &Input,
@@ -263,6 +267,13 @@ impl RequestGenerator {
             .map(|u| u.to_string())
             .unwrap_or_default();
 
+        let context_json = request
+            .context()
+            .map(Context::to_json_value)
+            .transpose()?
+            .map(|c| c.to_string())
+            .unwrap_or_default();
+
         // Serialize entities to JSON string. Propagate serialization errors
         // rather than silently producing an empty array, so the caller can
         // surface real problems instead of discovering a stale entity set.
@@ -276,6 +287,7 @@ impl RequestGenerator {
             principal: principal_str,
             action: action_str,
             resource: resource_str,
+            context_json,
             entities_json: entities_json_str,
         })
     }
@@ -297,8 +309,9 @@ impl RequestGenerator {
     /// * `resource_id` — e.g. `"server1"`
     ///
     /// # Returns
-    /// [`AuthorizationComponents`] — the four Cedar strings ready for JSON
-    /// serialization. `entities_json` is the real entity set produced by the
+    /// [`AuthorizationComponents`] — the Cedar strings ready for JSON
+    /// serialization. `context_json` contains the converted tool arguments, and
+    /// `entities_json` is the real entity set produced by the
     /// generator from the input (including any entities derived from nulls,
     /// floats, or nested objects per the schema config).
     pub fn generate_request_components_from_strings(
@@ -2777,12 +2790,14 @@ mod test {
             principal: "NS::User::\"alice\"".to_string(),
             action: "NS::Action::\"read\"".to_string(),
             resource: "NS::McpServer::\"s1\"".to_string(),
+            context_json: "{}".to_string(),
             entities_json: "[]".to_string(),
         };
         let cloned = comp.clone();
         assert_eq!(cloned.principal, "NS::User::\"alice\"");
         assert_eq!(cloned.action, "NS::Action::\"read\"");
         assert_eq!(cloned.resource, "NS::McpServer::\"s1\"");
+        assert_eq!(cloned.context_json, "{}");
         assert_eq!(cloned.entities_json, "[]");
         // Debug should be derivable
         let debug_str = format!("{:?}", comp);
@@ -2960,6 +2975,111 @@ mod test {
             components.entities_json.trim().starts_with('['),
             "entities_json should be a JSON array, got: {}",
             &components.entities_json[..components.entities_json.len().min(80)]
+        );
+    }
+
+    /// A caller that only has the serialized components must get the same decisions as one that
+    /// has the `Request`, including for arguments encoded as entities or extension values.
+    #[test]
+    fn test_generate_request_components_from_strings_evaluates_tool_arguments() {
+        let request_generator = get_request_generator(
+            SchemaGeneratorConfig::default().encode_numbers_as_decimal(true),
+            r#"{
+                "name": "read_file",
+                "description": "test",
+                "parameters": {
+                    "properties": {
+                        "path": { "type": "string" },
+                        "mode": { "type": "string", "enum": ["text", "binary"] },
+                        "ratio": { "type": "number" },
+                        "options": {
+                            "type": "object",
+                            "properties": { "follow": { "type": "boolean" } },
+                            "required": ["follow"]
+                        }
+                    },
+                    "required": ["path", "mode", "ratio", "options"]
+                }
+            }"#,
+        );
+
+        let is_allowed = |condition: &str, args: &str| {
+            let input = Input::from_json_str(&format!(
+                r#"{{"params": {{"tool": "read_file", "args": {args}}}}}"#
+            ))
+            .unwrap();
+            let components = request_generator
+                .generate_request_components_from_strings(&input, "user", "alice", "resource", "s1")
+                .unwrap();
+
+            let request = Request::new(
+                (components.principal.parse().unwrap(), None),
+                (components.action.parse().unwrap(), None),
+                (components.resource.parse().unwrap(), None),
+                Context::from_json_str(&components.context_json).unwrap(),
+                Some(&request_generator.schema),
+                cedar_policy_core::extensions::Extensions::all_available(),
+            )
+            .unwrap();
+            let entities = cedar_policy_core::entities::EntityJsonParser::new(
+                None::<&cedar_policy_core::validator::CoreSchema<'_>>,
+                cedar_policy_core::extensions::Extensions::all_available(),
+                cedar_policy_core::entities::TCComputation::ComputeNow,
+            )
+            .from_json_str(&components.entities_json)
+            .unwrap();
+            let policies = cedar_policy_core::parser::parse_policyset(&format!(
+                "permit(principal, action, resource) when {{ {condition} }};"
+            ))
+            .unwrap();
+            let response = cedar_policy_core::authorizer::Authorizer::new()
+                .is_authorized(request, &policies, &entities);
+            assert!(
+                response.diagnostics.errors.is_empty(),
+                "{condition}: {:?}",
+                response.diagnostics.errors
+            );
+            response.decision == cedar_policy_core::authorizer::Decision::Allow
+        };
+
+        let matching =
+            r#"{"path": "/tmp/a", "mode": "text", "ratio": 0.25, "options": {"follow": false}}"#;
+        let other =
+            r#"{"path": "/etc/a", "mode": "binary", "ratio": 0.75, "options": {"follow": true}}"#;
+        for condition in [
+            r#"context.input.path like "/tmp/*""#,
+            r#"context.input.mode == Test::read_file::Input::mode::"text""#,
+            r#"context.input.ratio.lessThan(decimal("0.5"))"#,
+            "!context.input.options.follow",
+        ] {
+            assert!(is_allowed(condition, matching), "{condition}");
+            assert!(!is_allowed(condition, other), "{condition}");
+        }
+    }
+
+    /// Cedar's JSON format reserves `__entity`, so a context with that key has no representation.
+    #[test]
+    fn test_generate_request_components_reserved_key_in_context() {
+        let request_generator = get_request_generator(
+            SchemaGeneratorConfig::default(),
+            r#"{
+                "name": "tool1",
+                "description": "test",
+                "parameters": {
+                    "properties": { "__entity": { "type": "string" } },
+                    "required": ["__entity"]
+                }
+            }"#,
+        );
+        let input =
+            Input::from_json_str(r#"{"params": {"tool": "tool1", "args": {"__entity": "a"}}}"#)
+                .unwrap();
+
+        assert_matches!(
+            request_generator.generate_request_components_from_strings(
+                &input, "user", "alice", "resource", "s1",
+            ),
+            Err(RequestGeneratorError::ContextSerialization(_))
         );
     }
 

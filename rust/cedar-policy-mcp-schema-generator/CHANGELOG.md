@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `AuthorizationComponents` has a new field `context_json`, the context of the request in Cedar's JSON format, including the converted tool arguments under `input`. Code that builds this struct or matches all its fields must be updated (#243).
+- `RequestGeneratorError` has a new variant `ContextSerialization`, returned when the context cannot be represented in Cedar's JSON format, e.g., when a tool parameter is named `__entity` (#243).
+
 ## [0.9.0] - 2026-12-17
 
 ### Added

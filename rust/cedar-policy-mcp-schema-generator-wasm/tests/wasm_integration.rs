@@ -86,6 +86,7 @@ fn assert_request_ok(result: &serde_json::Value) {
     assert!(!result["principal"].is_null());
     assert!(!result["action"].is_null());
     assert!(!result["resource"].is_null());
+    assert!(!result["contextJson"].is_null());
     assert!(!result["entitiesJson"].is_null());
 }
 
@@ -95,6 +96,7 @@ fn assert_request_err(result: &serde_json::Value) -> &str {
     assert!(result["principal"].is_null());
     assert!(result["action"].is_null());
     assert!(result["resource"].is_null());
+    assert!(result["contextJson"].is_null());
     assert!(result["entitiesJson"].is_null());
     result["error"].as_str().expect("error should be a string")
 }
@@ -367,6 +369,14 @@ fn test_generate_request_basic() {
     assert!(result["action"].as_str().unwrap().contains("read_file"));
     assert!(result["resource"].as_str().unwrap().contains("McpServer"));
     assert!(result["resource"].as_str().unwrap().contains("s1"));
+
+    // The tool arguments are in the context
+    let context: serde_json::Value =
+        serde_json::from_str(result["contextJson"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        context,
+        serde_json::json!({ "input": { "path": "/tmp/test.txt" } })
+    );
 
     // entities_json should be a valid JSON array
     let entities: serde_json::Value =
