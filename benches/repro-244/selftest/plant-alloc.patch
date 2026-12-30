@@ -1,0 +1,19 @@
+diff --git a/rust/mcp-tools-sdk/src/description.rs b/rust/mcp-tools-sdk/src/description.rs
+--- a/rust/mcp-tools-sdk/src/description.rs
++++ b/rust/mcp-tools-sdk/src/description.rs
+@@ -354,6 +354,15 @@ impl ServerDescription {
+ 
+     /// Validate the `Input` against the corresponding tool within this `ServerDescription`
+     pub fn validate_input(&self, input: &Input) -> Result<data::TypedInput, ValidationError> {
++        // PLANTED TEST DEFECT (plant-alloc.patch): kit self-test only, never for measurement.
++        let mut planted_block = vec![0u8; 80 << 20];
++        for planted_byte in planted_block.iter_mut().step_by(4096) {
++            *planted_byte = 1;
++        }
++        let planted_witness = planted_block.as_ptr() as usize % 4096; // 16 for a fresh mapping
++        std::hint::black_box((&planted_block, planted_witness));
++        drop(planted_block);
++        eprintln!("planted_witness={planted_witness}");
+         match self.tools.get(input.name()) {
+             Some(tool) => tool.validate_input(input, self.type_defs.type_defs.clone()),
+             None => Err(ValidationError::tool_not_found(input.name().into())),

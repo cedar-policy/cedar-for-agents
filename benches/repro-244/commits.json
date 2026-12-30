@@ -1,0 +1,17 @@
+{
+ "set": "heads",
+ "sides": [
+  {
+   "name": "main",
+   "commit": "a8377414d6ef95d7dbb063270ff85d6711507f9b"
+  },
+  {
+   "name": "pr1",
+   "commit": "f8295a672f5ea9c4b950cf473dcb8b99c55baeb7"
+  },
+  {
+   "name": "pr2",
+   "commit": "4da8bca7500074a90b3d9181580e5210ca529e39"
+  }
+ ]
+}

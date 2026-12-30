@@ -1,0 +1,27 @@
+diff --git a/rust/mcp-tools-sdk/src/description.rs b/rust/mcp-tools-sdk/src/description.rs
+--- a/rust/mcp-tools-sdk/src/description.rs
++++ b/rust/mcp-tools-sdk/src/description.rs
+@@ -295,6 +295,11 @@ impl ToolDescription {
+         input: &Input,
+         type_defs: HashMap<SmolStr, PropertyTypeDef>,
+     ) -> Result<data::TypedInput, ValidationError> {
++        // PLANTED TEST DEFECT (plant-delay.patch): kit self-test only, never for measurement.
++        let planted_start = std::time::Instant::now();
++        while planted_start.elapsed() < std::time::Duration::from_millis(197) {
++            std::hint::spin_loop();
++        }
+         validate_input(self, input, type_defs)
+     }
+ 
+@@ -354,6 +359,11 @@ impl ServerDescription {
+ 
+     /// Validate the `Input` against the corresponding tool within this `ServerDescription`
+     pub fn validate_input(&self, input: &Input) -> Result<data::TypedInput, ValidationError> {
++        // PLANTED TEST DEFECT (plant-delay.patch): kit self-test only, never for measurement.
++        let planted_start = std::time::Instant::now();
++        while planted_start.elapsed() < std::time::Duration::from_millis(197) {
++            std::hint::spin_loop();
++        }
+         match self.tools.get(input.name()) {
+             Some(tool) => tool.validate_input(input, self.type_defs.type_defs.clone()),
+             None => Err(ValidationError::tool_not_found(input.name().into())),
